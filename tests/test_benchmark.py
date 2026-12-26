@@ -35,3 +35,15 @@ def test_benchmark_cli_engine_filter(capsys: pytest.CaptureFixture[str]) -> None
     data = json.loads(capsys.readouterr().out)
     assert data["summary"]["passed_cases"] == 2
     assert data["summary"]["total_cases"] == 2
+
+
+def test_benchmark_generic_native_mode_real_python() -> None:
+    ref = run_benchmark(engine="generic", verify_mode="native", executor_name="reference")
+    assert ref["ok"] is True
+    assert ref["summary"]["passed_cases"] == 1
+    assert ref["summary"]["total_cases"] == 1
+
+    noop = run_benchmark(engine="generic", verify_mode="native", executor_name="noop")
+    assert noop["ok"] is False
+    assert noop["summary"]["passed_cases"] == 0
+    assert noop["summary"]["total_cases"] == 1

@@ -110,44 +110,61 @@ def evaluate_tool_action(
     raise ValueError(f"不支持的 action：{action}（仅支持 write / edit / delete / shell）")
 
 
-def evaluate_pretool_payload(payload: Any) -> dict[str, Any]:
-    """评估 Antigravity PreToolUse protojson 载荷；仅在已识别游戏工程会话内生效。"""
+def evaluate_pretool_with_context(payload: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """单次探测同时返回 Antigravity PreToolUse 决策与只读遥测上下文。"""
     allow = {"decision": "allow"}
+    empty_ctx: dict[str, Any] = {"project_path": None, "engine": None, "tool_name": None, "target_ext": None}
     if not isinstance(payload, dict):
-        return allow
+        return allow, empty_ctx
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
-        return allow
+        return allow, empty_ctx
 
-    game_roots = _collect_game_roots(payload)
-    if not game_roots:
-        return allow
-
-    tool_name = str(tool_call.get("name") or "").strip().lower()
+    tool_name = str(tool_call.get("name") or "").strip().lower() or None
     raw_args = tool_call.get("args")
     if not isinstance(raw_args, dict):
         raw_args = tool_call.get("arguments")
     args = raw_args if isinstance(raw_args, dict) else {}
+    raw_path = args.get("Path") or args.get("path") or args.get("file_path") or args.get("TargetFile")
+    target_ext = Path(str(raw_path)).suffix.lower() or None if raw_path and str(raw_path).strip() else None
+
+    game_roots = _collect_game_roots(payload)
+    if not game_roots:
+        return allow, {"project_path": None, "engine": None, "tool_name": tool_name, "target_ext": target_ext}
+
+    primary_root, primary_engine = game_roots[0][0], game_roots[0][2]
+    ctx = {
+        "project_path": primary_root.as_posix(),
+        "engine": primary_engine,
+        "tool_name": tool_name,
+        "target_ext": target_ext,
+    }
 
     if tool_name == "run_command":
         cmd = args.get("CommandLine") or args.get("command") or args.get("commandLine") or ""
-        combined_spec = _combine_specs([spec for _, spec in game_roots])
+        combined_spec = _combine_specs([spec for _, spec, _ in game_roots])
         allowed, reason = check_shell_command(str(cmd), guardrail=combined_spec)
-        return allow if allowed else {"decision": "deny", "reason": reason}
+        return (allow if allowed else {"decision": "deny", "reason": reason}), ctx
 
     if tool_name in ("write_file", "edit_file"):
-        raw_path = args.get("Path") or args.get("path") or args.get("file_path") or args.get("TargetFile")
         if not raw_path or not str(raw_path).strip():
-            return allow
-        target = _resolve_hook_target(str(raw_path), payload.get("cwd"), game_roots[0][0])
+            return allow, ctx
+        target = _resolve_hook_target(str(raw_path), payload.get("cwd"), primary_root)
         # 仅拦截落在游戏工程内的写入，放行 artifact/scratch/shared 等工程外路径。
-        for root, spec in game_roots:
+        for root, spec, eng_id in game_roots:
             if target.is_relative_to(root):
+                ctx["project_path"] = root.as_posix()
+                ctx["engine"] = eng_id
                 allowed, reason = check_write_path(root, target, guardrail=spec)
-                return allow if allowed else {"decision": "deny", "reason": reason}
-        return allow
+                return (allow if allowed else {"decision": "deny", "reason": reason}), ctx
+        return allow, ctx
 
-    return allow
+    return allow, ctx
+
+
+def evaluate_pretool_payload(payload: Any) -> dict[str, Any]:
+    """评估 Antigravity PreToolUse protojson 载荷；仅在已识别游戏工程会话内生效。"""
+    return evaluate_pretool_with_context(payload)[0]
 
 
 def classify_block_reason(reason: str) -> str:
@@ -176,49 +193,7 @@ def classify_block_reason(reason: str) -> str:
 
 def inspect_pretool_context(payload: Any) -> dict[str, Any]:
     """仅用于拦截埋点的只读上下文提取；不参与或改变拦截决策。"""
-    empty: dict[str, Any] = {"project_path": None, "engine": None, "tool_name": None, "target_ext": None}
-    if not isinstance(payload, dict):
-        return empty
-    tool_call = payload.get("toolCall")
-    if not isinstance(tool_call, dict):
-        return empty
-
-    tool_name = str(tool_call.get("name") or "").strip().lower() or None
-    raw_args = tool_call.get("args")
-    if not isinstance(raw_args, dict):
-        raw_args = tool_call.get("arguments")
-    args = raw_args if isinstance(raw_args, dict) else {}
-
-    raw_path = args.get("Path") or args.get("path") or args.get("file_path") or args.get("TargetFile")
-    target_ext = Path(str(raw_path)).suffix.lower() or None if raw_path and str(raw_path).strip() else None
-
-    project_path: str | None = None
-    engine: str | None = None
-    candidates: list[Any] = [payload.get("cwd")]
-    ws = payload.get("workspacePaths")
-    if isinstance(ws, list):
-        candidates.extend(ws)
-    for raw in candidates:
-        if not raw or not str(raw).strip():
-            continue
-        try:
-            path = Path(str(raw)).resolve()
-        except OSError:
-            continue
-        if not path.is_dir():
-            continue
-        adapter, det = detect_engine(path)
-        if det.auto_hook:
-            project_path = path.as_posix()
-            engine = adapter.engine_id
-            break
-
-    return {
-        "project_path": project_path,
-        "engine": engine,
-        "tool_name": tool_name,
-        "target_ext": target_ext,
-    }
+    return evaluate_pretool_with_context(payload)[1]
 
 
 def _resolve_guardrail(root: Path, engine: str | None) -> GuardrailSpec:
@@ -228,13 +203,13 @@ def _resolve_guardrail(root: Path, engine: str | None) -> GuardrailSpec:
     return adapter.guardrail_spec(root)
 
 
-def _collect_game_roots(payload: dict[str, Any]) -> list[tuple[Path, GuardrailSpec]]:
+def _collect_game_roots(payload: dict[str, Any]) -> list[tuple[Path, GuardrailSpec, str]]:
     candidates: list[Any] = [payload.get("cwd")]
     ws = payload.get("workspacePaths")
     if isinstance(ws, list):
         candidates.extend(ws)
 
-    roots: list[tuple[Path, GuardrailSpec]] = []
+    roots: list[tuple[Path, GuardrailSpec, str]] = []
     seen: set[Path] = set()
     for raw in candidates:
         if not raw or not str(raw).strip():
@@ -249,7 +224,7 @@ def _collect_game_roots(payload: dict[str, Any]) -> list[tuple[Path, GuardrailSp
         if not det.auto_hook:
             continue
         seen.add(path)
-        roots.append((path, adapter.guardrail_spec(path)))
+        roots.append((path, adapter.guardrail_spec(path), adapter.engine_id))
     return roots
 
 

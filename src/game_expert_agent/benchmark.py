@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import tempfile
 import uuid
 from contextlib import nullcontext
@@ -11,11 +12,39 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+import yaml
+
 from game_expert_agent.pipeline import (
     available_preset_executors,
     build_preset_step_executor,
     build_shell_step_executor,
     run_autonomous_task,
+)
+
+_UNITY_RUNTIME_ASMDEF = json.dumps(
+    {
+        "name": "Bench.Runtime",
+        "references": [],
+        "includePlatforms": [],
+        "excludePlatforms": [],
+        "autoReferenced": True,
+        "noEngineReferences": False,
+    },
+    indent=2,
+)
+_UNITY_EDITOR_TESTS_ASMDEF = json.dumps(
+    {
+        "name": "Bench.EditorTests",
+        "references": ["Bench.Runtime", "UnityEngine.TestRunner", "UnityEditor.TestRunner"],
+        "includePlatforms": ["Editor"],
+        "excludePlatforms": [],
+        "overrideReferences": True,
+        "precompiledReferences": ["nunit.framework.dll"],
+        "autoReferenced": False,
+        "defineConstraints": ["UNITY_INCLUDE_TESTS"],
+        "noEngineReferences": False,
+    },
+    indent=2,
 )
 
 _CASES: tuple[dict[str, Any], ...] = (
@@ -27,13 +56,30 @@ _CASES: tuple[dict[str, Any], ...] = (
         "task": "Fix CS1002 compile error in DamageCalculator.Compute and keep armor clamped >= 0.",
         "allow_paths": ["Assets/Scripts"],
         "target_rel": "Assets/Scripts/DamageCalculator.cs",
+        "test_rel": "Assets/Tests/Editor/DamageCalculatorTests.cs",
         "broken_code": (
-            "using System;\npublic static class DamageCalculator {\n"
-            "  public static int Compute(int d, int a) { return Math.Max(0, d - a) }\n}\n"
+            "using System;\n\n"
+            "namespace Bench\n{\n"
+            "    public static class DamageCalculator\n    {\n"
+            "        public static int Compute(int baseDamage, int armor)\n        {\n"
+            "            return Math.Max(0, baseDamage - armor)\n"
+            "        }\n    }\n}\n"
         ),
         "reference_code": (
-            "using System;\npublic static class DamageCalculator {\n"
-            "  public static int Compute(int d, int a) { return Math.Max(0, d - a); }\n}\n"
+            "using System;\n\n"
+            "namespace Bench\n{\n"
+            "    public static class DamageCalculator\n    {\n"
+            "        public static int Compute(int baseDamage, int armor)\n        {\n"
+            "            return Math.Max(0, baseDamage - armor);\n"
+            "        }\n    }\n}\n"
+        ),
+        "test_code": (
+            "using NUnit.Framework;\n\n"
+            "namespace Bench.Tests\n{\n"
+            "    public class DamageCalculatorTests\n    {\n"
+            "        [Test] public void Normal() { Assert.AreEqual(7, DamageCalculator.Compute(10, 3)); }\n"
+            "        [Test] public void Clamp() { Assert.AreEqual(0, DamageCalculator.Compute(5, 10)); }\n"
+            "    }\n}\n"
         ),
         "required_tokens": ("Math.Max(0",),
         "require_semicolon_return": True,
@@ -45,18 +91,35 @@ _CASES: tuple[dict[str, Any], ...] = (
         "task": "Eliminate GameObject.Find and LINQ GC allocations inside EnemyScanner.Update.",
         "allow_paths": ["Assets/Scripts"],
         "target_rel": "Assets/Scripts/EnemyScanner.cs",
+        "test_rel": "Assets/Tests/Editor/EnemyScannerTests.cs",
         "broken_code": (
-            "using System.Collections.Generic;\nusing System.Linq;\nusing UnityEngine;\n"
-            "public class EnemyScanner : MonoBehaviour {\n"
-            "  public List<Transform> enemies = new List<Transform>();\n"
-            "  void Update() { var p = GameObject.Find(\"Player\"); var a = enemies.Where(e => e != null).ToList(); }\n}\n"
+            "using System.Collections.Generic;\nusing System.Linq;\nusing UnityEngine;\n\n"
+            "namespace Bench\n{\n"
+            "    public class EnemyScanner : MonoBehaviour\n    {\n"
+            "        public List<Transform> enemies = new List<Transform>();\n"
+            "        void Update()\n        {\n"
+            "            var p = GameObject.Find(\"Player\");\n"
+            "            var a = enemies.Where(e => e != null).ToList();\n"
+            "            if (p != null && a.Count > 0) { }\n"
+            "        }\n    }\n}\n"
         ),
         "reference_code": (
-            "using System.Collections.Generic;\nusing UnityEngine;\n"
-            "public class EnemyScanner : MonoBehaviour {\n"
-            "  public List<Transform> enemies = new List<Transform>();\n"
-            "  private Transform _player;\n"
-            "  void Update() { if (_player == null) return; for (int i = 0; i < enemies.Count; i++) {} }\n}\n"
+            "using System.Collections.Generic;\nusing UnityEngine;\n\n"
+            "namespace Bench\n{\n"
+            "    public class EnemyScanner : MonoBehaviour\n    {\n"
+            "        public List<Transform> enemies = new List<Transform>();\n"
+            "        private Transform _player;\n"
+            "        void Update()\n        {\n"
+            "            if (_player == null) return;\n"
+            "            for (int i = 0; i < enemies.Count; i++) { }\n"
+            "        }\n    }\n}\n"
+        ),
+        "test_code": (
+            "using NUnit.Framework;\n\n"
+            "namespace Bench.Tests\n{\n"
+            "    public class EnemyScannerTests\n    {\n"
+            "        [Test] public void TypeExists() { Assert.IsNotNull(typeof(EnemyScanner)); }\n"
+            "    }\n}\n"
         ),
         "required_tokens": ("void Update",),
     },
@@ -67,8 +130,22 @@ _CASES: tuple[dict[str, Any], ...] = (
         "task": "Guard UnityEditor import in runtime DebugHud script.",
         "allow_paths": ["Assets/Scripts"],
         "target_rel": "Assets/Scripts/DebugHud.cs",
-        "broken_code": "using UnityEditor;\nusing UnityEngine;\npublic class DebugHud : MonoBehaviour {}\n",
-        "reference_code": "#if UNITY_EDITOR\nusing UnityEditor;\n#endif\nusing UnityEngine;\npublic class DebugHud : MonoBehaviour {}\n",
+        "test_rel": "Assets/Tests/Editor/DebugHudTests.cs",
+        "broken_code": (
+            "using UnityEditor;\nusing UnityEngine;\n\n"
+            "namespace Bench\n{\n    public class DebugHud : MonoBehaviour {}\n}\n"
+        ),
+        "reference_code": (
+            "#if UNITY_EDITOR\nusing UnityEditor;\n#endif\nusing UnityEngine;\n\n"
+            "namespace Bench\n{\n    public class DebugHud : MonoBehaviour {}\n}\n"
+        ),
+        "test_code": (
+            "using NUnit.Framework;\n\n"
+            "namespace Bench.Tests\n{\n"
+            "    public class DebugHudTests\n    {\n"
+            "        [Test] public void TypeExists() { Assert.IsNotNull(typeof(DebugHud)); }\n"
+            "    }\n}\n"
+        ),
         "required_tokens": ("class DebugHud",),
     },
     {
@@ -78,13 +155,25 @@ _CASES: tuple[dict[str, Any], ...] = (
         "task": "Replace bare async void and empty catch in InventoryLoader with Task and logging.",
         "allow_paths": ["Assets/Scripts"],
         "target_rel": "Assets/Scripts/InventoryLoader.cs",
+        "test_rel": "Assets/Tests/Editor/InventoryLoaderTests.cs",
         "broken_code": (
-            "using System.Threading.Tasks;\npublic class InventoryLoader {\n"
-            "  public async void LoadAsync() { try { await Task.Yield(); } catch {} }\n}\n"
+            "using System.Threading.Tasks;\n\n"
+            "namespace Bench\n{\n    public class InventoryLoader\n    {\n"
+            "        public async void LoadAsync() { try { await Task.Yield(); } catch {} }\n"
+            "    }\n}\n"
         ),
         "reference_code": (
-            "using System;\nusing System.Threading.Tasks;\npublic class InventoryLoader {\n"
-            "  public async Task LoadAsync() { try { await Task.Yield(); } catch (Exception ex) { Console.WriteLine(ex); } }\n}\n"
+            "using System;\nusing System.Threading.Tasks;\nusing UnityEngine;\n\n"
+            "namespace Bench\n{\n    public class InventoryLoader\n    {\n"
+            "        public async Task LoadAsync() { try { await Task.Yield(); } catch (Exception ex) { Debug.LogException(ex); } }\n"
+            "    }\n}\n"
+        ),
+        "test_code": (
+            "using NUnit.Framework;\n\n"
+            "namespace Bench.Tests\n{\n"
+            "    public class InventoryLoaderTests\n    {\n"
+            "        [Test] public void TypeExists() { Assert.IsNotNull(typeof(InventoryLoader)); }\n"
+            "    }\n}\n"
         ),
         "required_tokens": ("class InventoryLoader",),
     },
@@ -198,13 +287,12 @@ _CASES: tuple[dict[str, Any], ...] = (
         "case_id": "generic-custom-engine-compile",
         "engine": "generic",
         "category": "custom_engine",
-        "task": "Fix missing return semicolon in custom engine DamageCalc module.",
+        "task": "Fix syntax error in custom engine damage module and keep armor clamped >= 0.",
         "allow_paths": ["src"],
-        "target_rel": "src/damage.cpp",
-        "broken_code": "int computeDamage(int base, int armor) { return base > armor ? base - armor : 0 }\n",
-        "reference_code": "int computeDamage(int base, int armor) { return base > armor ? base - armor : 0; }\n",
-        "required_tokens": ("computeDamage",),
-        "require_semicolon_return": True,
+        "target_rel": "src/damage.py",
+        "broken_code": "def compute_damage(base: int, armor: int) -> int\n    return max(0, base - armor)\n",
+        "reference_code": "def compute_damage(base: int, armor: int) -> int:\n    return max(0, base - armor)\n",
+        "required_tokens": ("compute_damage",),
     },
 )
 _CASE_BY_ID = {case["case_id"]: case for case in _CASES}
@@ -225,6 +313,8 @@ def run_benchmark(
     cases: Sequence[str] | None = None,
     engine: str | None = None,
     verify_mode: str = "static",
+    unity_version: str = "2022.3.62f3",
+    engine_executable: str | Path | None = None,
     executor_name: str = "reference",
     agent_cmd: str | None = None,
     stage_models: Mapping[str, str] | None = None,
@@ -269,7 +359,7 @@ def run_benchmark(
         base_dir = Path(temp_base)
         for case in selected:
             case_dir = base_dir / case["case_id"]
-            _materialize_case_project(case_dir, case)
+            _materialize_case_project(case_dir, case, unity_version=unity_version)
             executor = _build_case_executor(
                 case_dir,
                 case,
@@ -289,6 +379,7 @@ def run_benchmark(
                 run_tests_mode="test",
                 max_compile_retries=2,
                 max_qa_reworks=2,
+                engine_executable=engine_executable,
                 shared_dir=shared_dir,
                 step_executor=executor,
                 verifier=case_verifier,
@@ -307,6 +398,9 @@ def run_benchmark(
                     "duration_sec": res["duration_sec"],
                     "error_codes": res["error_codes"],
                     "rework_reasons": res["rework_reasons"],
+                    "qa_rules": res.get("qa_rules", []),
+                    "events_path": res.get("events_path"),
+                    "test_summary": res.get("test_summary"),
                 }
             )
 
@@ -337,6 +431,7 @@ def run_benchmark(
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "executor": effective_executor,
         "verify_mode": mode,
+        "unity_version": unity_version,
         "engine_filter": needle or "all",
         "summary": summary,
         "cases": case_results,
@@ -375,13 +470,28 @@ def compare_benchmark_reports(baseline: dict[str, Any], candidate: dict[str, Any
     }
 
 
-def _materialize_case_project(case_dir: Path, case: dict[str, Any]) -> None:
+def _materialize_case_project(case_dir: Path, case: dict[str, Any], *, unity_version: str = "2022.3.62f3") -> None:
     eng = case["engine"]
     if eng == "unity":
         (case_dir / "ProjectSettings").mkdir(parents=True, exist_ok=True)
         (case_dir / "Packages").mkdir(parents=True, exist_ok=True)
-        (case_dir / "ProjectSettings" / "ProjectVersion.txt").write_text("m_EditorVersion: 2022.3.62f3\n", encoding="utf-8")
-        (case_dir / "Packages" / "manifest.json").write_text(json.dumps({"dependencies": {"com.unity.ugui": "1.0.0"}}), encoding="utf-8")
+        (case_dir / "Assets" / "Scripts").mkdir(parents=True, exist_ok=True)
+        (case_dir / "Assets" / "Tests" / "Editor").mkdir(parents=True, exist_ok=True)
+        major = unity_version.split(".", 1)[0]
+        tf_version = "1.8.0" if major.isdigit() and int(major) >= 6000 else "1.1.33"
+        (case_dir / "ProjectSettings" / "ProjectVersion.txt").write_text(f"m_EditorVersion: {unity_version}\n", encoding="utf-8")
+        (case_dir / "Packages" / "manifest.json").write_text(
+            json.dumps({"dependencies": {"com.unity.test-framework": tf_version, "com.unity.ugui": "1.0.0"}}, indent=2),
+            encoding="utf-8",
+        )
+        (case_dir / "Assets" / "Scripts" / "Bench.Runtime.asmdef").write_text(_UNITY_RUNTIME_ASMDEF, encoding="utf-8")
+        (case_dir / "Assets" / "Tests" / "Editor" / "Bench.EditorTests.asmdef").write_text(
+            _UNITY_EDITOR_TESTS_ASMDEF, encoding="utf-8"
+        )
+        if case.get("test_rel") and case.get("test_code"):
+            test_file = case_dir / case["test_rel"]
+            test_file.parent.mkdir(parents=True, exist_ok=True)
+            test_file.write_text(case["test_code"], encoding="utf-8")
     elif eng == "unreal":
         case_dir.mkdir(parents=True, exist_ok=True)
         (case_dir / "Bench.uproject").write_text(json.dumps({"EngineAssociation": "5.4", "Modules": [{"Name": "Bench", "Type": "Runtime"}]}), encoding="utf-8")
@@ -400,7 +510,19 @@ def _materialize_case_project(case_dir: Path, case: dict[str, Any]) -> None:
     else:
         manifest_dir = case_dir / ".game-agent"
         manifest_dir.mkdir(parents=True, exist_ok=True)
-        (manifest_dir / "engine.yaml").write_text("engine: custom-cpp\ndisplay_name: Bench Custom Engine\n", encoding="utf-8")
+        py_exe = sys.executable
+        manifest = {
+            "engine": "custom-py",
+            "display_name": "Bench Custom Engine",
+            "compile_command": f'"{py_exe}" -m py_compile src/damage.py',
+            "test_command": (
+                f'"{py_exe}" -c "import sys; sys.path.insert(0, \'src\'); import damage; '
+                'assert damage.compute_damage(10, 3) == 7 and damage.compute_damage(5, 10) == 0"'
+            ),
+        }
+        (manifest_dir / "engine.yaml").write_text(
+            yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        )
 
     target = case_dir / case["target_rel"]
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -447,10 +569,16 @@ def _make_static_verifier(case_dir: Path, case: dict[str, Any]) -> Callable[[str
         text = target.read_text(encoding="utf-8-sig", errors="replace")
         if mode == "compile":
             errors: list[dict[str, Any]] = []
-            if text.count("{") != text.count("}"):
-                errors.append({"code": "SYNTAX", "message": "} expected"})
-            if require_semi and re.search(r"return\s+[^;{}]+}", text):
-                errors.append({"code": "CS1002", "message": "; expected"})
+            if target.suffix == ".py":
+                try:
+                    compile(text, target.name, "exec")
+                except SyntaxError as exc:
+                    errors.append({"code": "SYNTAX", "line": exc.lineno or 1, "message": str(exc.msg)})
+            else:
+                if text.count("{") != text.count("}"):
+                    errors.append({"code": "SYNTAX", "message": "} expected"})
+                if require_semi and re.search(r"return\s+[^;{}]+}", text):
+                    errors.append({"code": "CS1002", "message": "; expected"})
             return {"ok": not errors, "status": "ok" if not errors else "compile_error", "diagnosis": {"compile_errors": errors}}
 
         if not all(tok in text for tok in required_tokens):

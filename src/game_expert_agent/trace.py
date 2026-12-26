@@ -287,6 +287,50 @@ def record_usage_event(
         return None
 
 
+def record_hook_heartbeat(
+    *,
+    project_path: str | Path,
+    engine: str,
+    tool_name: str | None = None,
+    usage_log_path: str | Path | None = None,
+) -> bool:
+    """按工程+引擎每日记录一次 PreToolUse 放行心跳，消除门禁“静默盲区”。"""
+    proj_name = Path(project_path).name or str(project_path)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    entry_key = f"{proj_name}:{engine}"
+    try:
+        log_path = default_usage_log_path(usage_log_path)
+        state_file = log_path.with_name("hook_heartbeat.json")
+        seen_today: list[str] = []
+        if state_file.is_file():
+            try:
+                loaded = json.loads(state_file.read_text(encoding="utf-8-sig", errors="replace"))
+            except json.JSONDecodeError:
+                loaded = {}
+            if isinstance(loaded, dict) and isinstance(loaded.get(today), list):
+                seen_today = [str(x) for x in loaded[today]]
+        if entry_key in seen_today:
+            return False
+        seen_today.append(entry_key)
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        # 仅保留当天条目，避免状态文件持续增长。
+        state_file.write_text(json.dumps({today: seen_today}, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        return False
+
+    record_usage_event(
+        source="hook",
+        action="pretool_active",
+        ok=True,
+        project_path=project_path,
+        engine=engine,
+        status="active",
+        meta={"tool_name": tool_name} if tool_name else None,
+        usage_log_path=usage_log_path,
+    )
+    return True
+
+
 def load_usage_events(
     *,
     days: int | None = 30,
@@ -353,6 +397,7 @@ def summarize_usage(
     error_codes: Counter[str] = Counter()
     qa_rules: Counter[str] = Counter()
     hook_denies: Counter[tuple[str, str]] = Counter()
+    hook_active: dict[tuple[str, str], dict[str, Any]] = {}
     generic_fallbacks: Counter[tuple[str, str, str]] = Counter()
     ok_calls = 0
 
@@ -386,7 +431,14 @@ def summarize_usage(
             cleaned = str(rule).strip()
             if cleaned:
                 qa_rules[cleaned] += 1
-        if source == "hook" and not is_ok:
+        if source == "hook" and action == "pretool_active":
+            key = (project or "-", engine or "unknown")
+            ts = str(item.get("timestamp") or "")
+            entry = hook_active.setdefault(key, {"project": key[0], "engine": key[1], "last_seen": ts, "count": 0})
+            entry["count"] += 1
+            if ts > entry["last_seen"]:
+                entry["last_seen"] = ts
+        elif source == "hook" and not is_ok:
             cat = str(meta.get("block_category") or "other")
             detail = str(item.get("detail") or "")[:120]
             hook_denies[(cat, detail)] += 1
@@ -432,6 +484,7 @@ def summarize_usage(
         "top_hook_denies": [
             {"category": cat, "detail": detail, "count": n} for (cat, detail), n in hook_denies.most_common(10)
         ],
+        "hook_active_projects": sorted(hook_active.values(), key=lambda row: row["last_seen"], reverse=True),
         "generic_fallbacks": [
             {"project": proj, "sub_engine": sub, "reason": reason, "count": n}
             for (proj, sub, reason), n in generic_fallbacks.most_common(10)

@@ -206,6 +206,14 @@ def test_run_events_rotation_and_usage_driven_improve(tmp_path: Path) -> None:
     assert summary["generic_fallbacks"][0]["reason"] == "generic_fallback"
     assert summary["slow_actions"][0]["action"] == "game_diagnose_log"
 
+    # pretool_active 心跳应出现在 hook_active_projects，而不计入 top_hook_denies
+    hb_log = tmp_path / "hb_summary.jsonl"
+    record_usage_event(source="hook", action="pretool_active", ok=True, project_path=proj, engine="threejs", status="active", usage_log_path=hb_log)
+    hb_sum = summarize_usage(days=7, usage_log_path=hb_log)
+    assert len(hb_sum["hook_active_projects"]) == 1
+    assert hb_sum["hook_active_projects"][0]["project"] == "ThreeProj"
+    assert hb_sum["top_hook_denies"] == []
+
     analysis = analyze_run_traces(proj, min_occurrences=2, usage_log_path=usage_log)
     # 1 (run_trace) + 1 (mcp game_diagnose_log) = 2，证明 pipeline 事件未重复计入
     assert analysis["recurring_errors"] == [{"code": "TS2322", "count": 2}]

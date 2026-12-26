@@ -17,9 +17,8 @@ from game_expert_agent.engines.base import write_engine_manifest_template
 from game_expert_agent.engines.registry import detect_engine, list_engines
 from game_expert_agent.hooks import (
     classify_block_reason,
-    evaluate_pretool_payload,
     evaluate_tool_action,
-    inspect_pretool_context,
+    evaluate_pretool_with_context,
 )
 from game_expert_agent.improve import (
     apply_improvement_proposal,
@@ -42,7 +41,12 @@ from game_expert_agent.pipeline import (
 )
 from game_expert_agent.profiler import profile_project, write_profile_yaml
 from game_expert_agent.qa_static import scan_touched_files
-from game_expert_agent.trace import extract_result_meta, record_usage_event, summarize_usage
+from game_expert_agent.trace import (
+    extract_result_meta,
+    record_hook_heartbeat,
+    record_usage_event,
+    summarize_usage,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -203,6 +207,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--stage-model", action="append", dest="stage_models")
     p_bench.add_argument("--models-config")
     p_bench.add_argument("--agent-cmd")
+    p_bench.add_argument("--unity-version", default="2022.3.62f3", help="Unity 评测工程版本号")
+    p_bench.add_argument("--executable", help="指定引擎可执行文件路径或目录")
     p_bench.add_argument("--output")
     p_bench.add_argument("--compare")
     p_bench.add_argument("--shared-dir")
@@ -382,9 +388,8 @@ def _cmd_check_hook(args: argparse.Namespace) -> int:
             payload = json.loads(raw) if raw.strip() else {}
         except json.JSONDecodeError:
             payload = {}
-        decision = evaluate_pretool_payload(payload)
+        decision, ctx = evaluate_pretool_with_context(payload)
         if decision.get("decision") == "deny":
-            ctx = inspect_pretool_context(payload)
             reason = str(decision.get("reason") or "")
             meta: dict[str, Any] = {"block_category": classify_block_reason(reason)}
             if ctx.get("tool_name"):
@@ -400,6 +405,12 @@ def _cmd_check_hook(args: argparse.Namespace) -> int:
                 status="denied",
                 detail=reason[:160],
                 meta=meta,
+            )
+        elif ctx.get("project_path") and ctx.get("engine"):
+            record_hook_heartbeat(
+                project_path=ctx["project_path"],
+                engine=ctx["engine"],
+                tool_name=ctx.get("tool_name"),
             )
         # PreToolUse 严格按 protojson 解析 stdout，必须只输出单行合法 JSON。
         print(json.dumps(decision, ensure_ascii=False))
@@ -547,6 +558,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             cases=args.cases,
             engine=args.engine,
             verify_mode=args.verify_mode,
+            unity_version=args.unity_version,
+            engine_executable=args.executable,
             executor_name=args.executor,
             agent_cmd=args.agent_cmd,
             stage_models=stage_models,
@@ -650,6 +663,9 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         print("高频 QA 规则：")
         for row in summary["top_qa_rules"][:8]:
             print(f"  - {row['rule']}: {row['count']}")
+    if summary.get("hook_active_projects"):
+        active = ", ".join(f"{r['project']}({r['engine']})" for r in summary["hook_active_projects"][:8])
+        print(f"门禁在线工程：{active}")
     if summary.get("top_hook_denies"):
         print("高频门禁拦截：")
         for row in summary["top_hook_denies"][:8]:

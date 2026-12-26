@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -149,20 +150,37 @@ class CocosAdapter:
         lock = self.inspect_lock(root)
 
         cmd = manifest.get("compile_command") if normalized == "compile" else manifest.get("test_command")
+        inferred = False
         if not (isinstance(cmd, str) and cmd.strip()):
+            inferred = True
             pkg = read_package_json(root)
             scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
             pm = detect_js_package_manager(root)
+            local_tsc = root / "node_modules" / ".bin" / ("tsc.cmd" if os.name == "nt" else "tsc")
             if normalized == "compile":
                 if "build" in scripts:
                     cmd = f"{pm} run build"
                 elif (root / "tsconfig.json").is_file():
-                    cmd = "npx tsc --noEmit"
+                    cmd = f"{local_tsc.as_posix()} --noEmit" if local_tsc.is_file() else "npx tsc --noEmit"
             elif "test" in scripts:
                 cmd = f"{pm} test"
 
         if not cmd:
             return {"ok": False, "status": "no_command_configured", "engine": self.engine_id, "lock": lock, "command": [], "log_path": None, "diagnosis": None}
+
+        if inferred:
+            first_token = cmd.split()[0]
+            if not (Path(first_token).is_file() or shutil.which(first_token)):
+                return {
+                    "ok": False,
+                    "status": "engine_not_found",
+                    "engine": self.engine_id,
+                    "lock": lock,
+                    "command": [cmd],
+                    "log_path": None,
+                    "diagnosis": None,
+                    "message": f"未在 PATH 或本地 node_modules/.bin 找到 `{first_token}`，请先安装 Node/包管理器或在 engine.yaml 显式配置命令。",
+                }
 
         res = run_manifest_command(
             root,

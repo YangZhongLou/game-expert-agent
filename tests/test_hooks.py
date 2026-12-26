@@ -144,3 +144,38 @@ def test_pretool_stdin_multi_engine_and_non_game_fail_open(
     assert logged["engine"] == "threejs"
     assert logged["meta"]["block_category"] == "vcs_command"
     assert logged["meta"]["tool_name"] == "run_command"
+
+
+def test_pretool_heartbeat_once_per_day_and_skips_non_game(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    usage_file = tmp_path / "hb_usage.jsonl"
+    monkeypatch.setenv("GAME_AGENT_USAGE_LOG", str(usage_file))
+
+    three = tmp_path / "ThreeHb"
+    (three / "src").mkdir(parents=True)
+    (three / "package.json").write_text(json.dumps({"dependencies": {"three": "0.170.0"}}), encoding="utf-8")
+    non_game = tmp_path / "PlainHb"
+    non_game.mkdir()
+
+    allow_payload = json.dumps(
+        {"cwd": str(three), "toolCall": {"name": "edit_file", "args": {"Path": "src/main.ts"}}}
+    )
+    for _ in range(2):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(allow_payload))
+        assert cli.main(["check-hook", "--pretool-stdin"]) == 0
+        assert json.loads(capsys.readouterr().out) == {"decision": "allow"}
+
+    # 非游戏仓库放行时不写心跳
+    non_game_payload = json.dumps(
+        {"cwd": str(non_game), "toolCall": {"name": "edit_file", "args": {"Path": "a.py"}}}
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(non_game_payload))
+    assert cli.main(["check-hook", "--pretool-stdin"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"decision": "allow"}
+
+    rows = [json.loads(line) for line in usage_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    hb_rows = [r for r in rows if r["action"] == "pretool_active"]
+    assert len(hb_rows) == 1
+    assert hb_rows[0]["engine"] == "threejs"
+    assert hb_rows[0]["project"] == "ThreeHb"

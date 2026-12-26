@@ -219,3 +219,18 @@ def test_unity_log_reload_clears_prior_errors_and_licensing() -> None:
     lic = parse_editor_log_text("IPC channel to LicensingClient doesn't exist (return code 199)")
     assert lic["ok"] is False
     assert lic["status"] == "licensing_error"
+
+
+def test_threejs_batch_check_missing_toolchain_returns_engine_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    three = tmp_path / "ThreeNoNode"
+    three.mkdir()
+    (three / "package.json").write_text(
+        json.dumps({"dependencies": {"three": "0.170.0"}, "scripts": {"build": "vite build"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("game_expert_agent.engines.threejs.shutil.which", lambda _name: None)
+    res = get_engine_adapter("threejs").batch_check(three, mode="compile")
+    assert res["ok"] is False
+    assert res["status"] == "engine_not_found"

@@ -20,7 +20,7 @@ _CRASH_RE = re.compile(
     re.IGNORECASE,
 )
 _ROSLYN_ERR_RE = re.compile(
-    r"^(?P<file>.+?)\((?P<line>\d+),(?P<col>\d+)\):\s*error\s+(?P<code>[A-Z]+\d+):\s*(?P<message>.+)$"
+    r"^(?P<file>.+?)\((?P<line>\d+),(?P<col>\d+)\):\s*error\s*(?P<code>[A-Z]*\d*)\s*:\s*(?P<message>.+)$"
 )
 _TS_COLON_ERR_RE = re.compile(
     r"^(?P<file>.+?):(?P<line>\d+):(?P<col>\d+)\s*-\s*error\s+(?P<code>TS\d+):\s*(?P<message>.+)$"
@@ -461,7 +461,7 @@ def parse_generic_build_log(
                 match.group("file"),
                 int(match.group("line")),
                 int(match.group("col")),
-                match.group("code"),
+                match.group("code") or "MSBUILD",
                 match.group("message"),
             )
         elif match := _TS_COLON_ERR_RE.match(stripped):

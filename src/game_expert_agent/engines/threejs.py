@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -175,11 +176,28 @@ class ThreeJsAdapter:
         lock = self.inspect_lock(root)
 
         cmd = manifest.get("compile_command") if normalized == "compile" else manifest.get("test_command")
+        inferred = False
         if not (isinstance(cmd, str) and cmd.strip()):
             cmd = _infer_threejs_command(root, normalized, test_filter)
+            inferred = True
 
         if not cmd:
             return {"ok": False, "status": "no_command_configured", "engine": self.engine_id, "lock": lock, "command": [], "log_path": None, "diagnosis": None}
+
+        if inferred:
+            first_token = cmd.split()[0]
+            local_bin = Path(first_token)
+            if not (local_bin.is_file() or shutil.which(first_token)):
+                return {
+                    "ok": False,
+                    "status": "engine_not_found",
+                    "engine": self.engine_id,
+                    "lock": lock,
+                    "command": [cmd],
+                    "log_path": None,
+                    "diagnosis": None,
+                    "message": f"未在 PATH 或本地 node_modules/.bin 找到 `{first_token}`，请先安装 Node/包管理器或在 engine.yaml 显式配置命令。",
+                }
 
         res = run_manifest_command(
             root,
@@ -241,12 +259,13 @@ def _infer_threejs_command(root: Path, normalized: str, test_filter: str | None)
     scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
     deps = _merged_deps(pkg)
     pm = detect_js_package_manager(root)
+    local_tsc = root / "node_modules" / ".bin" / ("tsc.cmd" if os.name == "nt" else "tsc")
 
     if normalized == "compile":
         if "typecheck" in scripts:
             return f"{pm} run typecheck"
         if (root / "tsconfig.json").is_file() or "typescript" in deps:
-            return "npx tsc --noEmit"
+            return f"{local_tsc.as_posix()} --noEmit" if local_tsc.is_file() else "npx tsc --noEmit"
         if "build" in scripts:
             return f"{pm} run build"
         return None
