@@ -199,6 +199,18 @@ def extract_result_meta(action: str, result: Any) -> dict[str, Any]:
     if warning_rules:
         meta["warning_rules"] = list(dict.fromkeys(warning_rules))[:20]
 
+    ignored_rules = [str(r).strip() for r in (result.get("ignored_rules") or ()) if str(r).strip()]
+    if ignored_rules:
+        meta["ignored_rules"] = list(dict.fromkeys(ignored_rules))[:20]
+    if isinstance(result.get("ignored_count"), int) and result["ignored_count"] > 0:
+        meta["ignored_count"] = result["ignored_count"]
+
+    diff_stats = result.get("diff_stats")
+    if isinstance(diff_stats, dict):
+        for src_key, dst_key in (("added", "diff_added"), ("deleted", "diff_deleted"), ("net", "diff_net")):
+            if isinstance(diff_stats.get(src_key), int):
+                meta[dst_key] = diff_stats[src_key]
+
     for int_key in ("error_count", "warning_count", "compile_retries", "qa_reworks"):
         if isinstance(result.get(int_key), int):
             meta[int_key] = result[int_key]
@@ -396,6 +408,8 @@ def summarize_usage(
     by_project: Counter[str] = Counter()
     error_codes: Counter[str] = Counter()
     qa_rules: Counter[str] = Counter()
+    warning_rules: Counter[str] = Counter()
+    ignored_rules: Counter[str] = Counter()
     hook_denies: Counter[tuple[str, str]] = Counter()
     hook_active: dict[tuple[str, str], dict[str, Any]] = {}
     generic_fallbacks: Counter[tuple[str, str, str]] = Counter()
@@ -431,6 +445,14 @@ def summarize_usage(
             cleaned = str(rule).strip()
             if cleaned:
                 qa_rules[cleaned] += 1
+        for rule in meta.get("warning_rules") or ():
+            cleaned = str(rule).strip()
+            if cleaned:
+                warning_rules[cleaned] += 1
+        for rule in meta.get("ignored_rules") or ():
+            cleaned = str(rule).strip()
+            if cleaned:
+                ignored_rules[cleaned] += 1
         if source == "hook" and action == "pretool_active":
             key = (project or "-", engine or "unknown")
             ts = str(item.get("timestamp") or "")
@@ -481,6 +503,8 @@ def summarize_usage(
         "by_project": [{"project": name, "calls": count} for name, count in by_project.most_common()],
         "top_error_codes": [{"code": c, "count": n} for c, n in error_codes.most_common(10)],
         "top_qa_rules": [{"rule": r, "count": n} for r, n in qa_rules.most_common(10)],
+        "top_warning_rules": [{"rule": r, "count": n} for r, n in warning_rules.most_common(10)],
+        "top_ignored_rules": [{"rule": r, "count": n} for r, n in ignored_rules.most_common(10)],
         "top_hook_denies": [
             {"category": cat, "detail": detail, "count": n} for (cat, detail), n in hook_denies.most_common(10)
         ],

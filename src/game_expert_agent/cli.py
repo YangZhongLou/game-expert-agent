@@ -375,7 +375,15 @@ def _cmd_qa_scan(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(result)
     else:
-        print(f"engine={result['engine']} ok={result['ok']} errors={result['error_count']} warnings={result['warning_count']}")
+        extras: list[str] = []
+        if result.get("ignored_count"):
+            rules_preview = ",".join(result.get("ignored_rules") or ())
+            extras.append(f"ignored={result['ignored_count']}" + (f"({rules_preview})" if rules_preview else ""))
+        ds = result.get("diff_stats")
+        if isinstance(ds, dict):
+            extras.append(f"diff=+{ds['added']}/-{ds['deleted']} (net={ds['net']:+d}, {ds['vcs']})")
+        suffix = (" " + " ".join(extras)) if extras else ""
+        print(f"engine={result['engine']} ok={result['ok']} errors={result['error_count']} warnings={result['warning_count']}{suffix}")
         for item in result["findings"]:
             print(f"  [{item['severity']}] {item['file']}:{item['line']} {item['rule']} - {item['message']}")
     return 0 if result["ok"] else 1
@@ -662,6 +670,14 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     if summary.get("top_qa_rules"):
         print("高频 QA 规则：")
         for row in summary["top_qa_rules"][:8]:
+            print(f"  - {row['rule']}: {row['count']}")
+    if summary.get("top_warning_rules"):
+        print("高频 QA 告警：")
+        for row in summary["top_warning_rules"][:8]:
+            print(f"  - {row['rule']}: {row['count']}")
+    if summary.get("top_ignored_rules"):
+        print("高频忽略 QA 规则（疑似误报）：")
+        for row in summary["top_ignored_rules"][:8]:
             print(f"  - {row['rule']}: {row['count']}")
     if summary.get("hook_active_projects"):
         active = ", ".join(f"{r['project']}({r['engine']})" for r in summary["hook_active_projects"][:8])

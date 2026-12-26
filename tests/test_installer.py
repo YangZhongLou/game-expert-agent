@@ -56,6 +56,7 @@ def test_install_doctor_uninstall_builtin_and_local_host(
     assert (agy_dir / "agents" / "game-client-engineer.md").is_file()
     qa_agent = (agy_dir / "agents" / "game-qa-verifier.md").read_text(encoding="utf-8")
     assert "edit_file" not in qa_agent and "write_file" not in qa_agent
+    assert "diff" in qa_agent and "旧逻辑" in qa_agent
 
     plugin_meta = json.loads((agy_dir / "plugin.json").read_text(encoding="utf-8"))
     assert plugin_meta["version"] == __version__

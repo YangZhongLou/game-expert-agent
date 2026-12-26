@@ -85,7 +85,8 @@ game-agent stats --days 7
 ## 日志留痕与持续改进
 
 - **单次运行事件流水**：每次 `game-agent run` 会在 `.game-agent/runs/<run_id>.events.jsonl` 实时追加分阶段事件（剖析、隔离、方案、编码、门禁拦截、编译、测试、QA、收尾），并在 `<run_id>.json` / `reports/<run_id>.md` 汇总 `stage_timings_sec`、`stage_costs_usd` 与 `qa_rules`。
-- **全局结构化遥测**：`~/.game-agent/usage.jsonl`（达到 10 MB 自动轮转为 `.1`）记录 `mcp` / `cli` / `hook` / `pipeline` 的状态、耗时、`error_codes`、`qa_rules`、`block_category` 与 `generic` 识别回落原因；可用 `game-agent stats --days 7` 查看热点排行。
+- **反膨胀与死代码 QA**：`game_qa_scan` / `game-agent qa-scan` 除引擎热路径规则外，默认以 `warning` 级别检查 `long-method`（>80 行）、`deep-nesting`（>3 层）、`commented-out-code`（≥5 行连续注释代码）、`dead-branch` 与 `unused-private-method`（跳过引擎生命周期/特性回调与 `partial class`），并自动采集 Git/SVN `diff_stats`（`+added / -deleted` 与净增 `net`）。
+- **全局结构化遥测**：`~/.game-agent/usage.jsonl`（达到 10 MB 自动轮转为 `.1`）记录 `mcp` / `cli` / `hook` / `pipeline` 的状态、耗时、`error_codes`、`qa_rules`、`warning_rules`、`ignored_rules`（误报监控）、`diff_net`、`block_category` 与 `generic` 识别回落原因；可用 `game-agent stats --days 7` 查看热点排行。
 - **反哺自动改进**：`game-agent improve <project>` 默认融合运行轨迹与全局 `usage.jsonl`（可用 `--no-usage` 关闭），自动识别高频编译错误、高频静态 QA 规则、重复门禁拦截与耗时瓶颈。
 
 ## 架构文档

@@ -13,6 +13,7 @@ from game_expert_agent.improve import (
 from game_expert_agent.packs import load_knowledge_packs, select_pack_names
 from game_expert_agent.trace import (
     append_run_event,
+    extract_result_meta,
     load_run_events,
     record_run_trace,
     record_usage_event,
@@ -231,3 +232,29 @@ def test_run_events_rotation_and_usage_driven_improve(tmp_path: Path) -> None:
     assert evolved["ok"] is True
     assert evolved["status"] == "evolved"
     assert any("qa-three-hotpath-alloc" in item["name"] for item in evolved["authored"])
+
+
+def test_ignored_rules_warning_rules_and_diff_meta_telemetry(tmp_path: Path) -> None:
+    qa_result = {
+        "ok": True,
+        "engine": "unity",
+        "error_count": 0,
+        "warning_count": 1,
+        "ignored_count": 2,
+        "ignored_rules": ["update-hotpath-lookup", "unused-private-method"],
+        "diff_stats": {"vcs": "git", "added": 12, "deleted": 30, "net": -18, "files": []},
+        "findings": [{"rule": "long-method", "severity": "warning", "line": 10}],
+    }
+    meta = extract_result_meta("game_qa_scan", qa_result)
+    assert meta["ignored_count"] == 2
+    assert meta["ignored_rules"] == ["update-hotpath-lookup", "unused-private-method"]
+    assert meta["warning_rules"] == ["long-method"]
+    assert meta["diff_added"] == 12
+    assert meta["diff_deleted"] == 30
+    assert meta["diff_net"] == -18
+
+    log_path = tmp_path / "ignored_usage.jsonl"
+    record_usage_event(source="mcp", action="game_qa_scan", ok=True, engine="unity", meta=meta, usage_log_path=log_path)
+    summary = summarize_usage(days=7, usage_log_path=log_path)
+    assert summary["top_warning_rules"] == [{"rule": "long-method", "count": 1}]
+    assert {r["rule"] for r in summary["top_ignored_rules"]} == {"update-hotpath-lookup", "unused-private-method"}

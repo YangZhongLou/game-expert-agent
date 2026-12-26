@@ -38,7 +38,7 @@ _RULES_CONTENT = """# game-expert-agent 默认工作流与安全红线
 
 1. **开工前自检**：先确认 `.game-agent/profile.yaml`（缺失或过期时调用 `game_profile_project` 刷新），并阅读同模块内 1~2 个同类标杆实现。
 2. **不可违背红线**：严禁手动修改或删除 `.meta`/`.import`/`.uid`，严禁裸改 `.unity`/`.prefab`/`.uasset`/`.umap`/`.scn`/`.glb` 等序列化或二进制资产，严禁自动执行 `git commit/push/reset --hard`、`svn commit/revert -R`。
-3. **改完自动验收**：先调用 `game_qa_scan`（或 `game-agent qa-scan`）检查每帧热路径与资源释放，再调用 `game_batch_check` 或对应引擎 L1 工具验证 0 Error；复杂任务可派发 `game-client-engineer` 实现，较大改动交由只读子代理 `game-qa-verifier` 复核。
+3. **改完自动验收**：先调用 `game_qa_scan`（或 `game-agent qa-scan`）检查每帧热路径、资源释放、超长方法/深嵌套/死代码及 `diff_stats` 增删行净增，再调用 `game_batch_check` 或对应引擎 L1 工具验证 0 Error；替换旧逻辑时直接删除废弃旧代码，不留注释块与一次性碎包装。复杂任务可派发 `game-client-engineer` 实现，较大改动交由只读子代理 `game-qa-verifier` 复核。
 4. **沉淀可复用经验**：排查出重复坑点时调用 `game_author_skill_or_rule`（默认 `scope="auto"`，`engine="auto"`）。
 """
 
@@ -51,10 +51,10 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 ---
 
 你是跨引擎游戏工程专家。按明确任务与写集完成实现并自行验证通过：
-1. 开工前先读 `.game-agent/profile.yaml`（缺失或过期调用 `game_profile_project`）与同模块 1~2 个同类标杆实现，严禁造多余抽象层。
+1. 开工前先读 `.game-agent/profile.yaml`（缺失或过期调用 `game_profile_project`）与同模块 1~2 个同类标杆实现，明确列出待删除的旧方法/旧分支/旧文件，严禁造多余抽象层。
 2. 严格遵守安全红线：禁止手改/删除 `.meta`/`.import`/`.uid`，禁止裸改引擎序列化/二进制资产，禁止执行 `git commit/push/reset --hard`、`svn commit/revert -R`。
-3. 遵守对应引擎的每帧热路径零分配、依赖边界与资源配对释放约束。
-4. 改完代码必须调用 `game_qa_scan`（或 `game-agent qa-scan`）并验证编译 0 Error 与相关测试；完成后做一轮减法审查并如实汇报改动与验证结果。
+3. 遵守对应引擎的每帧热路径零分配、依赖边界与资源配对释放约束；替换旧实现时同步删除废弃逻辑，不留注释代码块或一次性碎包装。
+4. 改完代码必须调用 `game_qa_scan`（或 `game-agent qa-scan`）并验证编译 0 Error 与相关测试；完成后对照 `diff_stats` 做一轮纯减法审查（清理旧代码、注释块、未引用私有方法与多余抽象）并如实汇报改动与验证结果。
 """
 
 _QA_AGENT_CONTENT = """---
@@ -67,8 +67,9 @@ tools: [read_file, run_command, manage_task]
 
 你是强制只读的跨引擎游戏 QA 验收专家。仅使用只读查询与诊断工具核查改动：
 1. 编译 0 Error，测试逐条核对通过。
-2. 结合 `game_qa_scan`（或 `game-agent qa-scan`）检查热路径分配/查找、边界越界、GPU/原生资源泄漏与多余抽象。
-3. 发现缺陷时输出结构化缺陷清单，绝不自行写入或修改文件。
+2. 结合 `game_qa_scan`（或 `game-agent qa-scan`）检查热路径分配/查找、边界越界、GPU/原生资源泄漏及超长方法/深嵌套/死代码告警。
+3. 核查 VCS `diff` 增删行净增（`+X / -Y`），验证被替换旧逻辑、注释代码块、未引用私有方法、单实现接口与一次性碎包装已彻底删除。
+4. 发现缺陷时输出结构化缺陷清单，绝不自行写入或修改文件。
 """
 
 _PLUGIN_README_CONTENT = f"""# Game Expert Agent

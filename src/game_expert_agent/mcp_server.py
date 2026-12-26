@@ -123,7 +123,7 @@ def create_mcp_server() -> MCPServer:
         files: list[str],
         engine: str = "auto",
     ) -> dict[str, Any]:
-        """按引擎对指定源码文件执行确定性静态 QA 审查（热路径分配/查找、边界越界、GPU 泄漏等）。"""
+        """按引擎对指定源码文件执行确定性静态 QA 审查（热路径分配/查找、边界越界、GPU 泄漏、超长方法/深嵌套/死代码及 VCS diff 增删统计）。"""
         def _exec() -> dict[str, Any]:
             root = Path(project_path).resolve()
             profile = _load_profile_yaml(root)
