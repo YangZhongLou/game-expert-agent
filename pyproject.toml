@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "game-expert-agent"
+version = "0.1.0"
+description = "Multi-engine autonomous engineering harness, L0 recovery MCP, and cross-IDE installer for Unity, Unreal, Godot, Cocos Creator, Three.js, and custom game engines."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "pyyaml>=6.0.1",
+    "mcp>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+game-agent = "game_expert_agent.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/game_expert_agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
