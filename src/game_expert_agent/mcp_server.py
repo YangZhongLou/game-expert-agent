@@ -16,7 +16,7 @@ from game_expert_agent.improve import author_skill_or_rule
 from game_expert_agent.pipeline import run_autonomous_task
 from game_expert_agent.profiler import profile_project, write_profile_yaml
 from game_expert_agent.qa_static import scan_touched_files
-from game_expert_agent.trace import record_usage_event
+from game_expert_agent.trace import extract_result_meta, record_usage_event
 
 SERVER_NAME = "game_expert_agent"
 
@@ -211,6 +211,12 @@ def _tracked(action: str, project_path: str | None, fn: Callable[[], dict[str, A
     ok = bool(res.get("ok", True)) if isinstance(res, dict) and "ok" in res else True
     status = str(res.get("status") or ("ok" if ok else "failed")) if isinstance(res, dict) else "ok"
     engine_id = str(res.get("engine")) if isinstance(res, dict) and res.get("engine") else None
+    detail: str | None = None
+    if not ok and isinstance(res, dict):
+        raw_detail = res.get("reason") or res.get("message")
+        if raw_detail:
+            detail = str(raw_detail)[:160]
+    meta = extract_result_meta(action, res)
     record_usage_event(
         source="mcp",
         action=action,
@@ -219,6 +225,8 @@ def _tracked(action: str, project_path: str | None, fn: Callable[[], dict[str, A
         engine=engine_id,
         status=status,
         duration_ms=(time.perf_counter() - started) * 1000,
+        detail=detail,
+        meta=meta or None,
     )
     return res
 

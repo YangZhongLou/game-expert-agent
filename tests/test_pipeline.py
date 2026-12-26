@@ -40,6 +40,21 @@ def test_pipeline_multi_engine_self_heal_and_qa(tmp_path: Path) -> None:
     assert res["qa_reworks"] == 1
     assert attempts == 2
     assert Path(res["report_md_path"]).is_file()
+    assert res["events_path"] and Path(res["events_path"]).is_file()
+    assert "three-hotpath-alloc" in res["qa_rules"]
+    assert "stage2_code" in res["stage_timings_sec"]
+    assert "stage3_qa" in res["stage_timings_sec"]
+    md_text = Path(res["report_md_path"]).read_text(encoding="utf-8")
+    assert "触发 QA 规则" in md_text and "three-hotpath-alloc" in md_text
+    assert "事件流水日志" in md_text
+
+    from game_expert_agent.trace import load_run_events, load_usage_events
+
+    events = load_run_events(three, res["run_id"])
+    stages = {e["stage"] for e in events}
+    assert {"stage0_profile", "stage1_plan", "stage2_code", "stage2_compile", "stage3_qa", "stage4_finish"} <= stages
+    usage_rows, _ = load_usage_events(days=1)
+    assert any(r["source"] == "pipeline" and r["engine"] == "threejs" and "three-hotpath-alloc" in (r.get("meta") or {}).get("qa_rules", []) for r in usage_rows)
 
 
 def test_pipeline_blocks_non_retryable_and_guardrail(tmp_path: Path) -> None:

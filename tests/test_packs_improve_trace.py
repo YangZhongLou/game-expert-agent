@@ -4,12 +4,20 @@ import json
 from pathlib import Path
 
 from game_expert_agent.improve import (
+    analyze_run_traces,
     author_skill_or_rule,
+    auto_evolve_from_traces,
     classify_reusability,
     rollback_skill_or_rule,
 )
 from game_expert_agent.packs import load_knowledge_packs, select_pack_names
-from game_expert_agent.trace import record_usage_event, summarize_usage
+from game_expert_agent.trace import (
+    append_run_event,
+    load_run_events,
+    record_run_trace,
+    record_usage_event,
+    summarize_usage,
+)
 
 
 def test_select_and_filter_shared_packs_by_engine(tmp_path: Path) -> None:
@@ -98,3 +106,120 @@ def test_usage_telemetry_engine_breakdown(tmp_path: Path) -> None:
     summary = summarize_usage(days=7, usage_log_path=log_path)
     assert summary["total_calls"] == 2
     assert summary["by_engine"] == {"threejs": 1, "unreal": 1}
+
+
+def test_run_events_rotation_and_usage_driven_improve(tmp_path: Path) -> None:
+    proj = tmp_path / "ThreeProj"
+    proj.mkdir()
+    (proj / "package.json").write_text(json.dumps({"dependencies": {"three": "0.170.0"}}), encoding="utf-8")
+
+    # 1. 分阶段事件流水读写
+    append_run_event(proj, run_id="run-evt-1", stage="stage0_profile", event="profiled", duration_ms=12.3, data={"engine": "threejs"})
+    append_run_event(proj, run_id="run-evt-1", stage="stage3_qa", event="qa_failed", ok=False, data={"qa_rules": ["three-hotpath-alloc"]})
+    events = load_run_events(proj, "run-evt-1")
+    assert len(events) == 2
+    assert events[0]["stage"] == "stage0_profile"
+    assert events[1]["data"]["qa_rules"] == ["three-hotpath-alloc"]
+
+    # 2. usage.jsonl 超限轮转
+    rot_log = tmp_path / "rotate.jsonl"
+    record_usage_event(source="cli", action="profile", ok=True, detail="a" * 60, usage_log_path=rot_log, max_bytes=40)
+    record_usage_event(source="cli", action="profile", ok=True, detail="b" * 60, usage_log_path=rot_log, max_bytes=40)
+    assert rot_log.is_file()
+    assert rot_log.with_name("rotate.jsonl.1").is_file()
+
+    # 3. 聚合指标 + improve 消费 mcp/cli/hook 遥测且不与 pipeline 重复计数
+    usage_log = tmp_path / "rich_usage.jsonl"
+    record_run_trace(
+        proj,
+        run_id="run-t1",
+        task="fix alloc",
+        outcome="delivered",
+        stage="stage4_deliver",
+        engine="threejs",
+        error_codes=["TS2322"],
+        qa_rules=["three-hotpath-alloc"],
+        stage_timings_sec={"stage2_compile": 2.5, "stage3_qa": 0.4},
+    )
+    # pipeline 同款事件应被 improve 跳过，避免 error/qa_rule 重复计数
+    record_usage_event(
+        source="pipeline",
+        action="run_autonomous_task",
+        ok=True,
+        project_path=proj,
+        engine="threejs",
+        status="delivered",
+        meta={"error_codes": ["TS2322"], "qa_rules": ["three-hotpath-alloc"]},
+        usage_log_path=usage_log,
+    )
+    # 来自 mcp/cli/hook 的独立遥测应参与汇总与候选规则生成
+    record_usage_event(
+        source="mcp",
+        action="game_diagnose_log",
+        ok=False,
+        project_path=proj,
+        engine="threejs",
+        status="compile_error",
+        duration_ms=120.0,
+        meta={"error_codes": ["TS2322"]},
+        usage_log_path=usage_log,
+    )
+    record_usage_event(
+        source="mcp",
+        action="game_qa_scan",
+        ok=False,
+        project_path=proj,
+        engine="threejs",
+        status="ok",
+        duration_ms=30.0,
+        meta={"qa_rules": ["three-hotpath-alloc"]},
+        usage_log_path=usage_log,
+    )
+    for _ in range(2):
+        record_usage_event(
+            source="hook",
+            action="pretool_deny",
+            ok=False,
+            project_path=proj,
+            engine="threejs",
+            status="denied",
+            detail="禁止裸改引擎序列化/二进制资产 `.glb`",
+            meta={"block_category": "serialized_asset", "tool_name": "write_file"},
+            usage_log_path=usage_log,
+        )
+    record_usage_event(
+        source="cli",
+        action="profile",
+        ok=True,
+        project_path=proj,
+        engine="generic",
+        status="ok",
+        duration_ms=50.0,
+        meta={"sub_engine": "custom", "detection_reason": "generic_fallback"},
+        usage_log_path=usage_log,
+    )
+
+    summary = summarize_usage(days=7, usage_log_path=usage_log)
+    assert summary["top_error_codes"][0] == {"code": "TS2322", "count": 2}
+    assert summary["top_qa_rules"][0] == {"rule": "three-hotpath-alloc", "count": 2}
+    assert summary["top_hook_denies"][0]["category"] == "serialized_asset"
+    assert summary["generic_fallbacks"][0]["reason"] == "generic_fallback"
+    assert summary["slow_actions"][0]["action"] == "game_diagnose_log"
+
+    analysis = analyze_run_traces(proj, min_occurrences=2, usage_log_path=usage_log)
+    # 1 (run_trace) + 1 (mcp game_diagnose_log) = 2，证明 pipeline 事件未重复计入
+    assert analysis["recurring_errors"] == [{"code": "TS2322", "count": 2}]
+    assert analysis["recurring_qa_rules"] == [{"rule": "three-hotpath-alloc", "count": 2}]
+    assert analysis["recurring_hook_denies"][0]["category"] == "serialized_asset"
+    assert analysis["stage_bottlenecks"][0]["stage"] == "stage2_compile"
+    assert any("[auto:hook:serialized_asset]" in r for r in analysis["candidate_rules"])
+
+    evolved = auto_evolve_from_traces(
+        proj,
+        min_occurrences=2,
+        shared_dir=tmp_path / "shared",
+        usage_log_path=usage_log,
+    )
+    assert evolved["ok"] is True
+    assert evolved["status"] == "evolved"
+    assert any("qa-three-hotpath-alloc" in item["name"] for item in evolved["authored"])

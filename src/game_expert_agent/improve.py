@@ -18,10 +18,10 @@ import yaml
 
 from game_expert_agent.engines.registry import detect_engine
 from game_expert_agent.packs import MAX_LEARNINGS_LINES, default_shared_dir
-from game_expert_agent.trace import load_run_traces
+from game_expert_agent.trace import load_run_traces, load_usage_events
 
 MAX_AUTO_ITEMS_PER_BUCKET = 12
-_AUTO_TAG_RE = re.compile(r"\[auto:(?:err|qa):[A-Za-z0-9_-]+\]")
+_AUTO_TAG_RE = re.compile(r"\[auto:(?:err|qa|qa_rule|hook):[A-Za-z0-9_-]+\]")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,48}$")
 _GENERIC_THIRD_PARTY_MODS = frozenset(
     {"unitask", "yooasset", "hybridclr", "xlua", "puerts", "luban", "fairygui", "three", "vitest", "gut"}
@@ -78,15 +78,22 @@ def analyze_run_traces(
     *,
     min_occurrences: int = 2,
     limit: int = 100,
+    include_usage: bool = True,
+    usage_days: int = 30,
+    usage_log_path: str | Path | None = None,
 ) -> dict[str, Any]:
     if min_occurrences < 1:
         raise ValueError("min_occurrences 必须 >= 1")
 
-    traces = load_run_traces(project_path, limit=limit)
+    root = Path(project_path).resolve()
+    traces = load_run_traces(root, limit=limit)
     error_counts: Counter[str] = Counter()
     reason_counts: Counter[str] = Counter()
     reason_samples: dict[str, str] = {}
     failed_path_counts: Counter[str] = Counter()
+    qa_rule_counts: Counter[str] = Counter()
+    hook_deny_counts: Counter[tuple[str, str]] = Counter()
+    stage_timings: dict[str, list[float]] = {}
 
     for trace in traces:
         outcome = str(trace.get("outcome") or "")
@@ -94,6 +101,13 @@ def analyze_run_traces(
             normalized = str(code).strip().upper()
             if normalized:
                 error_counts[normalized] += 1
+        for rule in trace.get("qa_rules") or []:
+            cleaned = str(rule).strip()
+            if cleaned:
+                qa_rule_counts[cleaned] += 1
+        for stage_name, elapsed in (trace.get("stage_timings_sec") or {}).items():
+            if isinstance(elapsed, (int, float)):
+                stage_timings.setdefault(str(stage_name), []).append(float(elapsed))
         for reason in trace.get("rework_reasons") or []:
             raw = str(reason).strip()
             if not raw:
@@ -107,6 +121,39 @@ def analyze_run_traces(
                 if cleaned:
                     failed_path_counts[cleaned] += 1
 
+    usage_events_analyzed = 0
+    if include_usage:
+        events, _ = load_usage_events(
+            days=usage_days,
+            project_filter=root.name,
+            usage_log_path=usage_log_path,
+        )
+        proj_name_lower = root.name.lower()
+        for ev in events:
+            if str(ev.get("project") or "").strip().lower() != proj_name_lower:
+                continue
+            source = str(ev.get("source") or "")
+            # 跳过 pipeline 事件，避免与本地 run_traces 重复计数。
+            if source == "pipeline":
+                continue
+            usage_events_analyzed += 1
+            action = str(ev.get("action") or "")
+            meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+            if action in ("diagnose-log", "batch-check", "game_diagnose_log", "game_batch_check"):
+                for code in meta.get("error_codes") or ():
+                    normalized = str(code).strip().upper()
+                    if normalized:
+                        error_counts[normalized] += 1
+            if action in ("qa-scan", "game_qa_scan"):
+                for rule in meta.get("qa_rules") or ():
+                    cleaned = str(rule).strip()
+                    if cleaned:
+                        qa_rule_counts[cleaned] += 1
+            if source == "hook" and not bool(ev.get("ok")):
+                cat = str(meta.get("block_category") or "other")
+                detail = str(ev.get("detail") or "")[:120]
+                hook_deny_counts[(cat, detail)] += 1
+
     recurring_errors = [{"code": c, "count": n} for c, n in error_counts.most_common() if n >= min_occurrences]
     recurring_reasons = [
         {"reason": reason_samples[norm], "normalized": norm, "count": n}
@@ -114,11 +161,39 @@ def analyze_run_traces(
         if n >= min_occurrences
     ]
     hotspot_paths = [{"path": p, "count": n} for p, n in failed_path_counts.most_common() if n >= min_occurrences]
+    recurring_qa_rules = [{"rule": r, "count": n} for r, n in qa_rule_counts.most_common() if n >= min_occurrences]
+    recurring_hook_denies = [
+        {"category": cat, "detail": detail, "count": n}
+        for (cat, detail), n in hook_deny_counts.most_common()
+        if n >= min_occurrences
+    ]
+    stage_bottlenecks = sorted(
+        (
+            {
+                "stage": st,
+                "avg_sec": round(sum(vals) / len(vals), 3),
+                "max_sec": round(max(vals), 3),
+                "samples": len(vals),
+            }
+            for st, vals in stage_timings.items()
+            if vals
+        ),
+        key=lambda row: (-row["avg_sec"], row["stage"]),
+    )
 
     candidate_rules = [
         f"- [auto:err:{item['code']}] 近期重复触发 {item['code']}（{item['count']} 次），修改前请先核对相关符号、引用与语法。"
         for item in recurring_errors
     ]
+    for item in recurring_qa_rules:
+        candidate_rules.append(
+            f"- [auto:qa_rule:{item['rule']}] 近期重复命中静态 QA 规则 `{item['rule']}`（{item['count']} 次），提交前请主动规避并自检。"
+        )
+    for item in recurring_hook_denies:
+        snippet = item["detail"].replace("\n", " ")[:100]
+        candidate_rules.append(
+            f"- [auto:hook:{item['category']}] 近期门禁重复拦截（{item['count']} 次）：严禁触发 `{item['category']}` 违规操作（{snippet}）。"
+        )
     for item in recurring_reasons:
         digest = hashlib.sha1(item["normalized"].encode("utf-8")).hexdigest()[:8]
         snippet = item["reason"].replace("\n", " ")[:120]
@@ -126,10 +201,14 @@ def analyze_run_traces(
 
     return {
         "trace_count": len(traces),
+        "usage_events_analyzed": usage_events_analyzed,
         "min_occurrences": min_occurrences,
         "recurring_errors": recurring_errors,
         "recurring_reasons": recurring_reasons,
+        "recurring_qa_rules": recurring_qa_rules,
+        "recurring_hook_denies": recurring_hook_denies,
         "hotspot_paths": hotspot_paths,
+        "stage_bottlenecks": stage_bottlenecks,
         "candidate_rules": candidate_rules,
     }
 
@@ -139,9 +218,18 @@ def propose_improvements(
     *,
     min_occurrences: int = 2,
     proposal_id: str | None = None,
+    include_usage: bool = True,
+    usage_days: int = 30,
+    usage_log_path: str | Path | None = None,
 ) -> dict[str, Any]:
     root = Path(project_path).resolve()
-    analysis = analyze_run_traces(root, min_occurrences=min_occurrences)
+    analysis = analyze_run_traces(
+        root,
+        min_occurrences=min_occurrences,
+        include_usage=include_usage,
+        usage_days=usage_days,
+        usage_log_path=usage_log_path,
+    )
     learnings_path = root / ".game-agent" / "learnings.md"
     existing_lines = _read_lines(learnings_path)
     existing_keys = {_rule_dedup_key(line) for line in existing_lines if line.strip()}
@@ -467,11 +555,20 @@ def auto_evolve_from_traces(
     min_occurrences: int = 2,
     scope: str = "auto",
     shared_dir: str | Path | None = None,
+    include_usage: bool = True,
+    usage_days: int = 30,
+    usage_log_path: str | Path | None = None,
     verifier: Callable[[], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
     root = Path(project_path).resolve()
     engine_id = detect_engine(root)[0].engine_id
-    analysis = analyze_run_traces(root, min_occurrences=min_occurrences)
+    analysis = analyze_run_traces(
+        root,
+        min_occurrences=min_occurrences,
+        include_usage=include_usage,
+        usage_days=usage_days,
+        usage_log_path=usage_log_path,
+    )
     authored: list[dict[str, Any]] = []
 
     for item in analysis["recurring_errors"]:
@@ -488,6 +585,28 @@ def auto_evolve_from_traces(
                 kind="rule",
                 name=slug,
                 description=f"{engine_id} {code} 重复编译错误防护规则",
+                content=body,
+                scope=scope,
+                engine=engine_id,
+                shared_dir=shared_dir,
+                verifier=verifier,
+            )
+        )
+
+    for item in analysis["recurring_qa_rules"]:
+        rule_id = item["rule"]
+        slug = _to_slug(f"{engine_id}-qa-{rule_id}")
+        body = (
+            f"# 静态 QA 防护：{rule_id}（{engine_id}）\n\n"
+            f"- 近期累计命中 `{rule_id}` {item['count']} 次。\n"
+            "- 编码阶段提前检查并规避该规则，完成后再跑 `game_qa_scan` 核验。"
+        )
+        authored.append(
+            author_skill_or_rule(
+                root,
+                kind="rule",
+                name=slug,
+                description=f"{engine_id} {rule_id} 重复静态 QA 缺陷防护规则",
                 content=body,
                 scope=scope,
                 engine=engine_id,
@@ -525,7 +644,13 @@ def auto_evolve_from_traces(
             )
         )
 
-    proposal = propose_improvements(root, min_occurrences=min_occurrences)
+    proposal = propose_improvements(
+        root,
+        min_occurrences=min_occurrences,
+        include_usage=include_usage,
+        usage_days=usage_days,
+        usage_log_path=usage_log_path,
+    )
     learnings_result: dict[str, Any] = proposal
     if proposal["status"] == "proposal_created":
         learnings_result = apply_improvement_proposal(root, proposal["proposal_path"], approved=True, verifier=verifier)

@@ -18,12 +18,12 @@ import yaml
 
 from game_expert_agent.engines.base import detect_vcs
 from game_expert_agent.engines.registry import detect_engine
-from game_expert_agent.hooks import check_write_path
+from game_expert_agent.hooks import check_write_path, classify_block_reason
 from game_expert_agent.improve import auto_evolve_from_traces
 from game_expert_agent.packs import load_knowledge_packs, render_packs_prompt, select_pack_names
 from game_expert_agent.profiler import profile_project, write_profile_yaml
 from game_expert_agent.qa_static import scan_touched_files
-from game_expert_agent.trace import record_run_trace
+from game_expert_agent.trace import append_run_event, record_run_trace, record_usage_event
 
 DEFAULT_MAX_COMPILE_RETRIES = 4
 DEFAULT_MAX_QA_REWORKS = 2
@@ -126,6 +126,7 @@ def run_autonomous_task(
     caller_allow = list(allowed_paths) if allowed_paths is not None else None
 
     # Stage 0：引擎探测、冷启动剖析、知识包匹配与锁探测
+    t_stage0 = time.perf_counter()
     adapter, _ = detect_engine(root, explicit_engine=engine)
     engine_id = adapter.engine_id
     guardrail = adapter.guardrail_spec(root)
@@ -135,6 +136,39 @@ def run_autonomous_task(
     loaded_packs = load_knowledge_packs(profile, project_path=root, shared_dir=shared_dir)
     knowledge_prompt = render_packs_prompt(loaded_packs)
     lock = adapter.inspect_lock(root)
+    stage0_sec = round(time.perf_counter() - t_stage0, 3)
+
+    stage_timings_sec: dict[str, float] = {"stage0_profile": stage0_sec}
+    stage_costs_usd: dict[str, float] = {}
+    qa_rules_triggered: list[str] = []
+    events_file: Path | None = None
+
+    def _emit_event(
+        stage: str,
+        event: str,
+        *,
+        ok: bool = True,
+        duration_ms: float | None = None,
+        cost_usd: float | None = None,
+        detail: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        nonlocal events_file
+        if dry_run:
+            return
+        written = append_run_event(
+            root,
+            run_id=run_id,
+            stage=stage,
+            event=event,
+            ok=ok,
+            duration_ms=duration_ms,
+            cost_usd=cost_usd,
+            detail=detail,
+            data=data,
+        )
+        if written is not None:
+            events_file = written
 
     base_info: dict[str, Any] = {
         "run_id": run_id,
@@ -158,6 +192,19 @@ def run_autonomous_task(
             "message": "Stage 0 预检就绪（dry_run=True），未切分支或执行写入。",
         }
 
+    _emit_event(
+        "stage0_profile",
+        "profiled",
+        ok=True,
+        duration_ms=stage0_sec * 1000,
+        data={
+            "engine": engine_id,
+            "verify_channel": profile["default_verify_channel"],
+            "lock_status": lock.get("status"),
+            "selected_packs": selected_packs,
+        },
+    )
+
     error_codes: list[str] = []
     rework_reasons: list[str] = []
     touched_paths: list[str] = []
@@ -174,6 +221,16 @@ def run_autonomous_task(
         message: str,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        total_ms = (time.perf_counter() - started) * 1000
+        _emit_event(
+            "stage4_finish",
+            status,
+            ok=ok,
+            duration_ms=total_ms,
+            cost_usd=spent_usd if spent_usd else None,
+            detail=message,
+            data={"final_stage": stage, "compile_retries": compile_retries, "qa_reworks": qa_reworks},
+        )
         return _finalize_run(
             root,
             base_info,
@@ -191,6 +248,11 @@ def run_autonomous_task(
             error_codes=error_codes,
             rework_reasons=rework_reasons,
             touched_paths=touched_paths,
+            qa_rules=qa_rules_triggered,
+            stage_timings_sec=stage_timings_sec,
+            stage_costs_usd=stage_costs_usd,
+            loaded_packs=base_info["loaded_pack_names"],
+            events_path=events_file.as_posix() if events_file else None,
             isolation=isolation,
             vcs=str(profile.get("vcs") or "none"),
             test_summary=last_test_summary,
@@ -200,7 +262,18 @@ def run_autonomous_task(
         )
 
     if isolate_git and profile["vcs"] in ("git", "both"):
+        t_iso = time.perf_counter()
         isolation = prepare_isolation(root, run_id, create_branch=True)
+        iso_sec = round(time.perf_counter() - t_iso, 3)
+        stage_timings_sec["stage0_isolate"] = round(stage_timings_sec.get("stage0_isolate", 0.0) + iso_sec, 3)
+        _emit_event(
+            "stage0_isolate",
+            str(isolation.get("status") or "checked"),
+            ok=bool(isolation["isolated"]),
+            duration_ms=iso_sec * 1000,
+            detail=isolation.get("detail"),
+            data={"branch": isolation.get("branch")},
+        )
         if not isolation["isolated"]:
             return finish(False, "isolation_failed", "stage0_isolate", isolation.get("detail", isolation["status"]))
 
@@ -213,6 +286,7 @@ def run_autonomous_task(
         )
 
     # Stage 1：只读方案与关键歧义断点
+    t_plan = time.perf_counter()
     try:
         plan_res = step_executor(
             "plan",
@@ -228,8 +302,27 @@ def run_autonomous_task(
             },
         )
     except Exception as exc:
+        plan_sec = round(time.perf_counter() - t_plan, 3)
+        stage_timings_sec["stage1_plan"] = round(stage_timings_sec.get("stage1_plan", 0.0) + plan_sec, 3)
+        _emit_event("stage1_plan", "executor_error", ok=False, duration_ms=plan_sec * 1000, detail=str(exc))
         return finish(False, "executor_error", "stage1_plan", f"步骤执行器异常：{exc}")
-    spent_usd += float(plan_res.get("cost_usd", 0.0))
+    plan_sec = round(time.perf_counter() - t_plan, 3)
+    plan_cost = float(plan_res.get("cost_usd", 0.0))
+    spent_usd += plan_cost
+    stage_timings_sec["stage1_plan"] = round(stage_timings_sec.get("stage1_plan", 0.0) + plan_sec, 3)
+    if plan_cost:
+        stage_costs_usd["stage1_plan"] = round(stage_costs_usd.get("stage1_plan", 0.0) + plan_cost, 6)
+    _emit_event(
+        "stage1_plan",
+        "planned",
+        ok=not bool(plan_res.get("needs_clarification")),
+        duration_ms=plan_sec * 1000,
+        cost_usd=plan_cost or None,
+        data={
+            "needs_clarification": bool(plan_res.get("needs_clarification")),
+            "allowed_count": len(plan_res.get("allowed_paths") or ()) if isinstance(plan_res.get("allowed_paths"), list) else 0,
+        },
+    )
     if breaker := _check_circuit_breakers(started, max_wall_time_sec, spent_usd, budget_limit_usd):
         return finish(False, breaker, "stage1_plan", f"触发硬熔断：{breaker}")
 
@@ -244,16 +337,22 @@ def run_autonomous_task(
 
     effective_allow, lock_error = _resolve_effective_allowlist(root, caller_allow, plan_res.get("allowed_paths"))
     if lock_error:
+        _emit_event("stage1_plan", "allowlist_violation", ok=False, detail=lock_error, data={"block_category": "allowlist"})
         return finish(False, "guardrail_violation", "stage1_plan", lock_error)
 
     # Stage 2 + Stage 3：编码编译自愈与只读 QA 返工闭环
     last_compile_errors: list[dict[str, Any]] = []
     last_qa_defects: list[str] = []
+    code_attempt = 0
+    compile_attempt = 0
+    qa_round = 0
 
     while True:
         while True:
             if breaker := _check_circuit_breakers(started, max_wall_time_sec, spent_usd, budget_limit_usd):
                 return finish(False, breaker, "stage2_code", f"触发硬熔断：{breaker}")
+            code_attempt += 1
+            t_code = time.perf_counter()
             try:
                 code_res = step_executor(
                     "code",
@@ -271,26 +370,65 @@ def run_autonomous_task(
                     },
                 )
             except Exception as exc:
+                code_sec = round(time.perf_counter() - t_code, 3)
+                stage_timings_sec["stage2_code"] = round(stage_timings_sec.get("stage2_code", 0.0) + code_sec, 3)
+                _emit_event("stage2_code", "executor_error", ok=False, duration_ms=code_sec * 1000, detail=str(exc), data={"attempt": code_attempt})
                 return finish(False, "executor_error", "stage2_code", f"步骤执行器异常：{exc}")
-            spent_usd += float(code_res.get("cost_usd", 0.0))
+            code_sec = round(time.perf_counter() - t_code, 3)
+            code_cost = float(code_res.get("cost_usd", 0.0))
+            spent_usd += code_cost
+            stage_timings_sec["stage2_code"] = round(stage_timings_sec.get("stage2_code", 0.0) + code_sec, 3)
+            if code_cost:
+                stage_costs_usd["stage2_code"] = round(stage_costs_usd.get("stage2_code", 0.0) + code_cost, 6)
+            step_touched = [str(p) for p in (code_res.get("touched_paths") or [])]
+            _emit_event(
+                "stage2_code",
+                "edited",
+                ok=True,
+                duration_ms=code_sec * 1000,
+                cost_usd=code_cost or None,
+                data={"attempt": code_attempt, "touched_count": len(step_touched)},
+            )
 
-            for path in (str(p) for p in (code_res.get("touched_paths") or [])):
+            for path in step_touched:
                 allowed, reason = check_write_path(root, path, allowed_paths=effective_allow, guardrail=guardrail)
                 if not allowed:
+                    _emit_event(
+                        "stage2_guardrail",
+                        "blocked",
+                        ok=False,
+                        detail=reason,
+                        data={"path": path, "block_category": classify_block_reason(reason)},
+                    )
                     rework_reasons.append(reason)
                     return finish(False, "guardrail_violation", "stage2_code", reason)
                 touched_paths.append(path)
 
+            compile_attempt += 1
+            t_compile = time.perf_counter()
             compile_res = (
                 verifier("compile")
                 if verifier
                 else adapter.batch_check(root, "compile", executable=engine_executable)
             )
-            if compile_res.get("ok"):
+            compile_sec = round(time.perf_counter() - t_compile, 3)
+            stage_timings_sec["stage2_compile"] = round(stage_timings_sec.get("stage2_compile", 0.0) + compile_sec, 3)
+            compile_ok = bool(compile_res.get("ok"))
+            compile_status = str(compile_res.get("status") or ("ok" if compile_ok else "failed"))
+            diag = compile_res.get("diagnosis") or {}
+            step_compile_errors = list(diag.get("compile_errors") or [])
+            step_codes = [str(err.get("code") or "").strip() for err in step_compile_errors if str(err.get("code") or "").strip()]
+            _emit_event(
+                "stage2_compile",
+                compile_status,
+                ok=compile_ok,
+                duration_ms=compile_sec * 1000,
+                data={"attempt": compile_attempt, "error_codes": list(dict.fromkeys(step_codes))[:20]},
+            )
+            if compile_ok:
                 last_compile_errors = []
                 break
 
-            compile_status = str(compile_res.get("status") or "failed")
             if compile_status in _NON_RETRYABLE_COMPILE_STATUSES:
                 return finish(
                     False,
@@ -299,12 +437,8 @@ def run_autonomous_task(
                     f"检测到不可靠代码修复解决的环境故障：{compile_status}，已立即中止。",
                 )
 
-            diag = compile_res.get("diagnosis") or {}
-            last_compile_errors = list(diag.get("compile_errors") or [])
-            for err in last_compile_errors:
-                code = str(err.get("code") or "").strip()
-                if code:
-                    error_codes.append(code)
+            last_compile_errors = step_compile_errors
+            error_codes.extend(step_codes)
             compile_retries += 1
             if compile_retries > max_compile_retries:
                 return finish(
@@ -317,22 +451,33 @@ def run_autonomous_task(
         if breaker := _check_circuit_breakers(started, max_wall_time_sec, spent_usd, budget_limit_usd):
             return finish(False, breaker, "stage3_qa", f"触发硬熔断：{breaker}")
 
+        qa_round += 1
         test_ok = True
         round_defects: list[str] = []
         test_res: dict[str, Any] | None = None
         if run_tests_mode:
+            t_test = time.perf_counter()
             test_res = (
                 verifier(run_tests_mode)
                 if verifier
                 else adapter.batch_check(root, run_tests_mode, executable=engine_executable)
             )
+            test_sec = round(time.perf_counter() - t_test, 3)
+            stage_timings_sec["stage3_test"] = round(stage_timings_sec.get("stage3_test", 0.0) + test_sec, 3)
             summary_obj = (test_res.get("test_results") or {}).get("summary")
             if isinstance(summary_obj, dict):
                 last_test_summary = summary_obj
-            if not test_res.get("ok"):
-                test_ok = False
-                cases = (test_res.get("test_results") or {}).get("cases") or []
-                failed_cases = [c for c in cases if c.get("result") == "Failed"]
+            cases = (test_res.get("test_results") or {}).get("cases") or []
+            failed_cases = [c for c in cases if c.get("result") == "Failed"]
+            test_ok = bool(test_res.get("ok"))
+            _emit_event(
+                "stage3_test",
+                str(test_res.get("status") or ("ok" if test_ok else "failed")),
+                ok=test_ok,
+                duration_ms=test_sec * 1000,
+                data={"round": qa_round, "failed_count": len(failed_cases)},
+            )
+            if not test_ok:
                 if failed_cases:
                     round_defects.extend(f"测试失败：{c.get('fullname') or c.get('name')}" for c in failed_cases)
                 else:
@@ -347,15 +492,37 @@ def run_autonomous_task(
             "test_results": test_res,
             "read_only": True,
         }
+        t_qa = time.perf_counter()
         if qa_checker is not None:
             qa_res = qa_checker(qa_ctx)
         elif enable_static_qa:
             qa_res = scan_touched_files(root, qa_ctx["touched_paths"], engine=engine_id, profile=profile)
         else:
             qa_res = {"ok": True, "defects": []}
+        qa_sec = round(time.perf_counter() - t_qa, 3)
+        stage_timings_sec["stage3_qa"] = round(stage_timings_sec.get("stage3_qa", 0.0) + qa_sec, 3)
 
+        step_qa_rules = [
+            str(f["rule"]).strip()
+            for f in (qa_res.get("findings") or ())
+            if isinstance(f, dict) and f.get("severity") == "error" and f.get("rule")
+        ]
+        qa_rules_triggered.extend(step_qa_rules)
+        qa_ok = bool(qa_res.get("ok"))
         qa_defects = [str(d) for d in (qa_res.get("defects") or [])]
-        if not qa_res.get("ok") or qa_defects:
+        _emit_event(
+            "stage3_qa",
+            "ok" if qa_ok and not qa_defects else "qa_failed",
+            ok=qa_ok and not qa_defects,
+            duration_ms=qa_sec * 1000,
+            data={
+                "round": qa_round,
+                "qa_rules": list(dict.fromkeys(step_qa_rules))[:20],
+                "error_count": qa_res.get("error_count", len(qa_defects)),
+                "warning_count": qa_res.get("warning_count", 0),
+            },
+        )
+        if not qa_ok or qa_defects:
             round_defects.extend(qa_defects or ["QA 检查未通过"])
 
         if test_ok and not round_defects:
@@ -649,6 +816,11 @@ def _finalize_run(
     error_codes: list[str],
     rework_reasons: list[str],
     touched_paths: list[str],
+    qa_rules: list[str],
+    stage_timings_sec: dict[str, float],
+    stage_costs_usd: dict[str, float],
+    loaded_packs: list[str],
+    events_path: str | None,
     isolation: dict[str, Any] | None,
     vcs: str,
     test_summary: dict[str, Any] | None,
@@ -660,6 +832,7 @@ def _finalize_run(
     dedup_codes = list(dict.fromkeys(error_codes))
     dedup_reasons = list(dict.fromkeys(rework_reasons))
     dedup_touched = list(dict.fromkeys(touched_paths))
+    dedup_qa_rules = list(dict.fromkeys(qa_rules))
     vcs_diff_summary = _collect_vcs_diff_summary(root, vcs)
 
     trace_path = record_run_trace(
@@ -675,7 +848,31 @@ def _finalize_run(
         error_codes=dedup_codes,
         rework_reasons=dedup_reasons,
         touched_paths=dedup_touched,
+        qa_rules=dedup_qa_rules,
+        stage_timings_sec=stage_timings_sec,
+        stage_costs_usd=stage_costs_usd,
+        loaded_packs=loaded_packs,
+        events_path=events_path,
         extra=extra,
+    )
+
+    record_usage_event(
+        source="pipeline",
+        action="run_autonomous_task",
+        ok=ok,
+        project_path=root,
+        engine=engine_id,
+        status=status,
+        duration_ms=duration_sec * 1000,
+        detail=message[:160],
+        meta={
+            "stage": stage,
+            "compile_retries": compile_retries,
+            "qa_reworks": qa_reworks,
+            "spent_usd": round(spent_usd, 4),
+            "error_codes": dedup_codes[:20],
+            "qa_rules": dedup_qa_rules[:20],
+        },
     )
 
     reports_dir = root / ".game-agent" / "reports"
@@ -697,8 +894,12 @@ def _finalize_run(
         "error_codes": dedup_codes,
         "rework_reasons": dedup_reasons,
         "touched_paths": dedup_touched,
+        "qa_rules": dedup_qa_rules,
+        "stage_timings_sec": dict(stage_timings_sec),
+        "stage_costs_usd": dict(stage_costs_usd),
         "test_summary": test_summary,
         "vcs_diff_summary": vcs_diff_summary,
+        "events_path": events_path,
         "trace_path": trace_path.as_posix(),
         "report_json_path": report_json.as_posix(),
         "report_md_path": report_md.as_posix(),
@@ -720,6 +921,16 @@ def _finalize_run(
         f"- **改动文件**：{len(dedup_touched)}",
     ]
     md_lines.extend(f"  - `{p}`" for p in dedup_touched)
+    if stage_timings_sec:
+        timing_text = ", ".join(f"{k}={v}s" for k, v in stage_timings_sec.items())
+        md_lines.append(f"- **阶段耗时**：{timing_text}")
+    if stage_costs_usd:
+        cost_text = ", ".join(f"{k}=${v}" for k, v in stage_costs_usd.items())
+        md_lines.append(f"- **阶段费用**：{cost_text}")
+    if dedup_qa_rules:
+        md_lines.append(f"- **触发 QA 规则**：{', '.join(dedup_qa_rules)}")
+    if events_path:
+        md_lines.append(f"- **事件流水日志**：`{events_path}`")
     if test_summary:
         md_lines.append(
             f"- **测试汇总**：total={test_summary.get('total', 0)} / passed={test_summary.get('passed', 0)} / "

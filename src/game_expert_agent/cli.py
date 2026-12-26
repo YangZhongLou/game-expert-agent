@@ -15,7 +15,12 @@ from game_expert_agent import __version__
 from game_expert_agent.benchmark import compare_benchmark_reports, list_benchmark_cases, run_benchmark
 from game_expert_agent.engines.base import write_engine_manifest_template
 from game_expert_agent.engines.registry import detect_engine, list_engines
-from game_expert_agent.hooks import evaluate_pretool_payload, evaluate_tool_action
+from game_expert_agent.hooks import (
+    classify_block_reason,
+    evaluate_pretool_payload,
+    evaluate_tool_action,
+    inspect_pretool_context,
+)
 from game_expert_agent.improve import (
     apply_improvement_proposal,
     author_skill_or_rule,
@@ -37,7 +42,7 @@ from game_expert_agent.pipeline import (
 )
 from game_expert_agent.profiler import profile_project, write_profile_yaml
 from game_expert_agent.qa_static import scan_touched_files
-from game_expert_agent.trace import record_usage_event, summarize_usage
+from game_expert_agent.trace import extract_result_meta, record_usage_event, summarize_usage
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -69,17 +74,24 @@ def main(argv: list[str] | None = None) -> int:
     if handler is None:
         return 2
 
+    args._telemetry = {}
     code = handler(args)
     is_pretool = args.command == "check-hook" and getattr(args, "pretool_stdin", False)
-    if args.command != "stats" and not is_pretool:
+    telemetry: dict[str, Any] = getattr(args, "_telemetry", {}) or {}
+    skip_usage = args.command == "stats" or is_pretool or bool(telemetry.get("skip_usage"))
+    if not skip_usage:
+        engine_arg = getattr(args, "engine", None)
+        resolved_engine = telemetry.get("engine") or (engine_arg if engine_arg and engine_arg != "auto" else None)
         record_usage_event(
             source="cli",
             action=args.command,
             ok=(code == 0),
             project_path=getattr(args, "project_path", None),
-            engine=getattr(args, "engine", None) if getattr(args, "engine", "auto") != "auto" else None,
-            status="ok" if code == 0 else f"exit_{code}",
+            engine=resolved_engine,
+            status=telemetry.get("status") or ("ok" if code == 0 else f"exit_{code}"),
             duration_ms=(time.perf_counter() - started) * 1000,
+            detail=telemetry.get("detail"),
+            meta=telemetry.get("meta") or None,
         )
     return code
 
@@ -179,6 +191,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--shared-dir")
     p_imp.add_argument("--list-assets", action="store_true")
     p_imp.add_argument("--rollback")
+    p_imp.add_argument("--no-usage", action="store_true", help="分析时忽略全局 usage.jsonl 遥测")
     p_imp.add_argument("--json", action="store_true", help="输出 JSON 格式")
 
     p_bench = sub.add_parser("bench", help="运行跨引擎评测集并做回归对比")
@@ -239,12 +252,38 @@ def _cmd_init_engine(args: argparse.Namespace) -> int:
     return 0
 
 
+def _attach_telemetry(
+    args: argparse.Namespace,
+    action: str,
+    result: dict[str, Any],
+    *,
+    engine: str | None = None,
+    skip_usage: bool = False,
+) -> None:
+    store = getattr(args, "_telemetry", None)
+    if not isinstance(store, dict):
+        return
+    if skip_usage:
+        store["skip_usage"] = True
+        return
+    store["engine"] = engine or result.get("engine")
+    if result.get("status"):
+        store["status"] = str(result["status"])
+    raw_detail = result.get("reason") or result.get("message")
+    if raw_detail and not result.get("ok", True):
+        store["detail"] = str(raw_detail)[:160]
+    meta = extract_result_meta(action, result)
+    if meta:
+        store["meta"] = meta
+
+
 def _cmd_profile(args: argparse.Namespace) -> int:
     try:
         profile = profile_project(args.project_path, engine=args.engine)
     except ValueError as exc:
         print(f"[error] {exc}", file=sys.stderr)
         return 2
+    _attach_telemetry(args, "profile", profile)
     if not args.no_write:
         written = write_profile_yaml(profile, args.project_path, args.output)
         profile = dict(profile, output_path=written.as_posix())
@@ -266,6 +305,7 @@ def _cmd_diagnose_log(args: argparse.Namespace) -> int:
     root = Path(args.project_path).resolve() if args.project_path else Path.cwd()
     adapter, _ = detect_engine(root, explicit_engine=args.engine)
     result = adapter.diagnose_log(root, log_path=args.log, max_errors=args.max_errors)
+    _attach_telemetry(args, "diagnose-log", result, engine=adapter.engine_id)
     if args.json:
         _print_json(result)
     else:
@@ -286,6 +326,7 @@ def _cmd_batch_check(args: argparse.Namespace) -> int:
         adapter, _ = detect_engine(root, explicit_engine=args.engine)
         if args.lock_only:
             lock = adapter.inspect_lock(root)
+            _attach_telemetry(args, "batch-check", {"ok": lock["status"] == "free", "status": lock["status"], "lock": lock}, engine=adapter.engine_id)
             if args.json:
                 _print_json(lock)
             else:
@@ -302,6 +343,7 @@ def _cmd_batch_check(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"[error] {exc}", file=sys.stderr)
         return 2
+    _attach_telemetry(args, "batch-check", result, engine=adapter.engine_id)
     if args.json:
         _print_json(result)
     else:
@@ -323,6 +365,7 @@ def _cmd_qa_scan(args: argparse.Namespace) -> int:
         except yaml.YAMLError:
             profile = None
     result = scan_touched_files(root, args.files, engine=args.engine, profile=profile)
+    _attach_telemetry(args, "qa-scan", result)
     if args.json:
         _print_json(result)
     else:
@@ -341,14 +384,22 @@ def _cmd_check_hook(args: argparse.Namespace) -> int:
             payload = {}
         decision = evaluate_pretool_payload(payload)
         if decision.get("decision") == "deny":
-            hook_project = payload.get("cwd") if isinstance(payload, dict) else None
+            ctx = inspect_pretool_context(payload)
+            reason = str(decision.get("reason") or "")
+            meta: dict[str, Any] = {"block_category": classify_block_reason(reason)}
+            if ctx.get("tool_name"):
+                meta["tool_name"] = ctx["tool_name"]
+            if ctx.get("target_ext"):
+                meta["target_ext"] = ctx["target_ext"]
             record_usage_event(
                 source="hook",
                 action="pretool_deny",
                 ok=False,
-                project_path=hook_project,
+                project_path=ctx.get("project_path") or (payload.get("cwd") if isinstance(payload, dict) else None),
+                engine=ctx.get("engine"),
                 status="denied",
-                detail=str(decision.get("reason") or "")[:160],
+                detail=reason[:160],
+                meta=meta,
             )
         # PreToolUse 严格按 protojson 解析 stdout，必须只输出单行合法 JSON。
         print(json.dumps(decision, ensure_ascii=False))
@@ -372,6 +423,10 @@ def _cmd_check_hook(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"[error] {exc}", file=sys.stderr)
         return 2
+    store = getattr(args, "_telemetry", None)
+    if isinstance(store, dict) and not result["allowed"]:
+        store["detail"] = str(result.get("reason") or "")[:160]
+        store["meta"] = {"block_category": classify_block_reason(str(result.get("reason") or ""))}
     if args.json:
         _print_json(result)
     else:
@@ -411,6 +466,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     except (ValueError, FileNotFoundError) as exc:
         print(f"[error] {exc}", file=sys.stderr)
         return 2
+    # 非 dry_run 运行已由 pipeline._finalize_run 写入带完整指标的 pipeline 事件，避免重复计数。
+    _attach_telemetry(args, "run", result, skip_usage=not args.dry_run)
     if args.json:
         _print_json(result)
     else:
@@ -419,6 +476,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_improve(args: argparse.Namespace) -> int:
+    include_usage = not getattr(args, "no_usage", False)
     try:
         if args.list_assets:
             result = {"ok": True, "status": "ok", **list_custom_assets(args.project_path, shared_dir=args.shared_dir)}
@@ -439,11 +497,21 @@ def _cmd_improve(args: argparse.Namespace) -> int:
                 shared_dir=args.shared_dir,
             )
         elif args.auto:
-            result = auto_evolve_from_traces(args.project_path, min_occurrences=args.min_occurrences, scope=args.scope, shared_dir=args.shared_dir)
+            result = auto_evolve_from_traces(
+                args.project_path,
+                min_occurrences=args.min_occurrences,
+                scope=args.scope,
+                shared_dir=args.shared_dir,
+                include_usage=include_usage,
+            )
         elif args.proposal_path:
             result = apply_improvement_proposal(args.project_path, args.proposal_path, approved=args.approve)
         else:
-            result = propose_improvements(args.project_path, min_occurrences=args.min_occurrences)
+            result = propose_improvements(
+                args.project_path,
+                min_occurrences=args.min_occurrences,
+                include_usage=include_usage,
+            )
     except (ValueError, OSError) as exc:
         print(f"[error] {exc}", file=sys.stderr)
         return 2
@@ -451,6 +519,16 @@ def _cmd_improve(args: argparse.Namespace) -> int:
         _print_json(result)
     else:
         print(f"status={result['status']} ok={result['ok']}")
+        analysis = result.get("analysis") if isinstance(result.get("analysis"), dict) else None
+        if analysis:
+            print(
+                f"analyzed: traces={analysis.get('trace_count', 0)} "
+                f"usage={analysis.get('usage_events_analyzed', 0)} "
+                f"err={len(analysis.get('recurring_errors') or ())} "
+                f"qa_rules={len(analysis.get('recurring_qa_rules') or ())} "
+                f"hook_denies={len(analysis.get('recurring_hook_denies') or ())} "
+                f"bottlenecks={len(analysis.get('stage_bottlenecks') or ())}"
+            )
     return 0 if result["ok"] else 1
 
 
@@ -484,6 +562,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         print(f"[error] {exc}", file=sys.stderr)
         return 2
+    _attach_telemetry(args, "bench", report)
     if args.json:
         _print_json(report)
     else:
@@ -552,8 +631,33 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     print(
         f"统计范围：{window_label} | 总调用：{summary['total_calls']} "
         f"(成功 {summary['ok_calls']} / 失败 {summary['failed_calls']}) "
-        f"| 引擎分布：{summary['by_engine']}"
+        f"| 来源：{summary['by_source']} | 引擎：{summary['by_engine']}"
     )
+    if summary.get("by_status"):
+        print(f"状态分布：{summary['by_status']}")
+    slow_map = {row["action"]: row for row in summary.get("slow_actions") or ()}
+    if summary.get("by_action"):
+        print("高频动作：")
+        for row in summary["by_action"][:8]:
+            lat = slow_map.get(row["action"])
+            lat_text = f" avg={lat['avg_ms']}ms max={lat['max_ms']}ms" if lat else ""
+            print(f"  - {row['action']}: {row['total']} (ok={row['ok']}, failed={row['failed']}){lat_text}")
+    if summary.get("top_error_codes"):
+        print("高频错误码：")
+        for row in summary["top_error_codes"][:8]:
+            print(f"  - {row['code']}: {row['count']}")
+    if summary.get("top_qa_rules"):
+        print("高频 QA 规则：")
+        for row in summary["top_qa_rules"][:8]:
+            print(f"  - {row['rule']}: {row['count']}")
+    if summary.get("top_hook_denies"):
+        print("高频门禁拦截：")
+        for row in summary["top_hook_denies"][:8]:
+            print(f"  - [{row['category']}] {row['count']}x {row['detail']}")
+    if summary.get("generic_fallbacks"):
+        print("引擎识别回落 generic：")
+        for row in summary["generic_fallbacks"][:8]:
+            print(f"  - {row['project']} (sub={row['sub_engine']}, reason={row['reason']}): {row['count']}")
     return 0
 
 

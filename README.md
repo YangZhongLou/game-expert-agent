@@ -82,6 +82,12 @@ game-agent bench --engine threejs
 game-agent stats --days 7
 ```
 
+## 日志留痕与持续改进
+
+- **单次运行事件流水**：每次 `game-agent run` 会在 `.game-agent/runs/<run_id>.events.jsonl` 实时追加分阶段事件（剖析、隔离、方案、编码、门禁拦截、编译、测试、QA、收尾），并在 `<run_id>.json` / `reports/<run_id>.md` 汇总 `stage_timings_sec`、`stage_costs_usd` 与 `qa_rules`。
+- **全局结构化遥测**：`~/.game-agent/usage.jsonl`（达到 10 MB 自动轮转为 `.1`）记录 `mcp` / `cli` / `hook` / `pipeline` 的状态、耗时、`error_codes`、`qa_rules`、`block_category` 与 `generic` 识别回落原因；可用 `game-agent stats --days 7` 查看热点排行。
+- **反哺自动改进**：`game-agent improve <project>` 默认融合运行轨迹与全局 `usage.jsonl`（可用 `--no-usage` 关闭），自动识别高频编译错误、高频静态 QA 规则、重复门禁拦截与耗时瓶颈。
+
 ## 架构文档
 
 详见 [docs/architecture.md](docs/architecture.md) 与 [AGENTS.md](AGENTS.md)。

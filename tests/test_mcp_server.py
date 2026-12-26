@@ -48,10 +48,11 @@ def test_mcp_server_real_stdio_multi_engine(tmp_path: Path) -> None:
     log_file.write_text("src/bad.ts:1:1 - error TS2304: Cannot find name 'THREE'.\n", encoding="utf-8")
 
     shared = tmp_path / "shared"
+    usage_log = tmp_path / "mcp_usage.jsonl"
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "game_expert_agent", "mcp-serve"],
-        env={"GAME_AGENT_SHARED_DIR": str(shared)},
+        env={"GAME_AGENT_SHARED_DIR": str(shared), "GAME_AGENT_USAGE_LOG": str(usage_log)},
     )
 
     async def exercise() -> None:
@@ -84,3 +85,9 @@ def test_mcp_server_real_stdio_multi_engine(tmp_path: Path) -> None:
             assert "threejs/core" in dry["selected_packs"]
 
     asyncio.run(exercise())
+
+    rows = [json.loads(line) for line in usage_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    diag_row = next(r for r in rows if r["action"] == "game_diagnose_log")
+    qa_row = next(r for r in rows if r["action"] == "game_qa_scan")
+    assert diag_row["meta"]["error_codes"] == ["TS2304"]
+    assert "three-hotpath-alloc" in qa_row["meta"]["qa_rules"]

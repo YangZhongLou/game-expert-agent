@@ -124,7 +124,8 @@ def test_pretool_stdin_multi_engine_and_non_game_fail_open(
     assert json.loads(capsys.readouterr().out)["decision"] == "deny"
 
     env = dict(os.environ)
-    env["GAME_AGENT_USAGE_LOG"] = str(tmp_path / "u.jsonl")
+    usage_file = tmp_path / "u.jsonl"
+    env["GAME_AGENT_USAGE_LOG"] = str(usage_file)
     proc = subprocess.run(
         [sys.executable, "-m", "game_expert_agent", "check-hook", "--pretool-stdin"],
         input=payload_str,
@@ -135,4 +136,11 @@ def test_pretool_stdin_multi_engine_and_non_game_fail_open(
     )
     assert proc.returncode == 0
     out_obj = json.loads(proc.stdout)
+    assert set(out_obj.keys()) == {"decision", "reason"}
     assert out_obj["decision"] == "deny"
+
+    logged = json.loads(usage_file.read_text(encoding="utf-8").splitlines()[-1])
+    assert logged["source"] == "hook"
+    assert logged["engine"] == "threejs"
+    assert logged["meta"]["block_category"] == "vcs_command"
+    assert logged["meta"]["tool_name"] == "run_command"

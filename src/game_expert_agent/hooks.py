@@ -150,6 +150,77 @@ def evaluate_pretool_payload(payload: Any) -> dict[str, Any]:
     return allow
 
 
+def classify_block_reason(reason: str) -> str:
+    """将门禁拦截原因归类为稳定标签，供统计与改进分析使用。"""
+    text = reason or ""
+    if "根目录以外" in text:
+        return "outside_root"
+    if "受保护目录" in text:
+        return "protected_dir"
+    if "元数据文件" in text and "命令行" not in text:
+        return "sidecar_asset"
+    if "序列化/二进制资产" in text:
+        return "serialized_asset"
+    if "只读阶段" in text:
+        return "read_only"
+    if "白名单" in text:
+        return "allowlist"
+    if "命令行删除、移动或重命名" in text:
+        return "meta_shell"
+    if "递归删除" in text:
+        return "destructive_wipe"
+    if "`git " in text or "`svn " in text:
+        return "vcs_command"
+    return "other"
+
+
+def inspect_pretool_context(payload: Any) -> dict[str, Any]:
+    """仅用于拦截埋点的只读上下文提取；不参与或改变拦截决策。"""
+    empty: dict[str, Any] = {"project_path": None, "engine": None, "tool_name": None, "target_ext": None}
+    if not isinstance(payload, dict):
+        return empty
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return empty
+
+    tool_name = str(tool_call.get("name") or "").strip().lower() or None
+    raw_args = tool_call.get("args")
+    if not isinstance(raw_args, dict):
+        raw_args = tool_call.get("arguments")
+    args = raw_args if isinstance(raw_args, dict) else {}
+
+    raw_path = args.get("Path") or args.get("path") or args.get("file_path") or args.get("TargetFile")
+    target_ext = Path(str(raw_path)).suffix.lower() or None if raw_path and str(raw_path).strip() else None
+
+    project_path: str | None = None
+    engine: str | None = None
+    candidates: list[Any] = [payload.get("cwd")]
+    ws = payload.get("workspacePaths")
+    if isinstance(ws, list):
+        candidates.extend(ws)
+    for raw in candidates:
+        if not raw or not str(raw).strip():
+            continue
+        try:
+            path = Path(str(raw)).resolve()
+        except OSError:
+            continue
+        if not path.is_dir():
+            continue
+        adapter, det = detect_engine(path)
+        if det.auto_hook:
+            project_path = path.as_posix()
+            engine = adapter.engine_id
+            break
+
+    return {
+        "project_path": project_path,
+        "engine": engine,
+        "tool_name": tool_name,
+        "target_ext": target_ext,
+    }
+
+
 def _resolve_guardrail(root: Path, engine: str | None) -> GuardrailSpec:
     if engine and engine.strip().lower() not in ("", "auto"):
         return get_engine_adapter(engine).guardrail_spec(root)
