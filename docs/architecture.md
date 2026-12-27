@@ -54,18 +54,23 @@ game-expert-agent/
 ├── AGENTS.md
 ├── docs/architecture.md
 ├── src/game_expert_agent/
-│   ├── engines/          # base.py / registry.py / unity.py / unreal.py / godot.py / cocos.py / threejs.py / generic.py
+│   ├── engines/          # base.py / registry.py / unity.py / unreal.py（含子目录 .uproject） / godot.py / cocos.py / threejs.py / generic.py
+│   ├── executors/        # antigravity_sdk.py（可选 Google Antigravity Python SDK 执行器）
 │   ├── knowledge_packs/  # common/ unity/ unreal/ godot/ cocos/ threejs/ generic/
 │   ├── profiler.py       # 统一画像门面
 │   ├── hooks.py          # 不可变安全边界 + PreToolUse
+│   ├── roster.py         # 项目多 Agent 工作室角色库、写集冲突与分级审美判定
+│   ├── worktree_pool.py  # 多 git worktree 并行池与受控本地集成分支合入/回滚
+│   ├── release_gates.py  # Gate A/B/C/D 上线门禁契约解析与机检评估
+│   ├── orchestrator.py   # 持久化多波次状态机、三权分立复验与 Webhook 回调
 │   ├── qa_static.py      # 跨引擎静态 QA 审查
 │   ├── packs.py          # 按引擎加载知识包与过滤公共规则
 │   ├── trace.py          # 轨迹留痕与使用统计
 │   ├── improve.py        # 失败聚类、安全校验、自建技能/规则与回滚
-│   ├── pipeline.py       # 5 阶段无人值守状态机
+│   ├── pipeline.py       # 5 阶段无人值守状态机（支持 branch/worktree 与角色透传）
 │   ├── benchmark.py      # 11 用例跨引擎评测集
-│   ├── mcp_server.py     # 7 个伴生 L0 MCP 工具
+│   ├── mcp_server.py     # 10 个伴生 L0 与编排 MCP 工具
 │   ├── installer.py      # 跨 IDE 无损安装/卸载/自检
-│   └── cli.py            # game-agent CLI
+│   └── cli.py            # game-agent CLI（含 release-check/wave/approve/orchestrator-status）
 └── tests/
 ```

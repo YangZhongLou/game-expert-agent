@@ -45,12 +45,20 @@ def prepare_isolation(
     run_id: str,
     *,
     create_branch: bool = True,
+    mode: str = "branch",
+    worktree_root: str = ".game-agent/worktrees",
 ) -> dict[str, Any]:
-    """检查 VCS 状态；Git 干净时创建独立分支，绝不执行 commit/push/reset。"""
+    """检查 VCS 状态；支持 branch 或轻量 git worktree 隔离，绝不执行 commit/push/reset。"""
     root = Path(project_path).resolve()
     vcs = detect_vcs(root)
 
     if vcs in ("git", "both"):
+        if mode == "worktree" and create_branch:
+            from game_expert_agent.worktree_pool import create_worktree
+
+            wt = create_worktree(root, run_id, worktree_root=worktree_root)
+            return {"vcs": "git", **wt}
+
         status_proc = _run_vcs_cmd(["git", "status", "--porcelain"], root)
         if status_proc is None:
             return {"vcs": "git", "isolated": False, "status": "git_unavailable", "branch": None}
@@ -106,6 +114,12 @@ def run_autonomous_task(
     budget_limit_usd: float | None = None,
     dry_run: bool = False,
     isolate_git: bool = True,
+    isolation_mode: str = "branch",
+    worktree_root: str = ".game-agent/worktrees",
+    role: str | None = None,
+    role_prompt: str | None = None,
+    studio: str | None = None,
+    read_only_role: bool = False,
     auto_improve: bool = False,
     shared_dir: str | Path | None = None,
     engine_executable: str | Path | None = None,
@@ -182,6 +196,9 @@ def run_autonomous_task(
         "selected_packs": selected_packs,
         "loaded_pack_names": [p["name"] for p in loaded_packs],
         "allowed_paths": caller_allow,
+        "isolation_mode": isolation_mode,
+        "role": role,
+        "studio": studio,
     }
 
     if dry_run:
@@ -261,9 +278,16 @@ def run_autonomous_task(
             extra=extra,
         )
 
+    exec_root = root
     if isolate_git and profile["vcs"] in ("git", "both"):
         t_iso = time.perf_counter()
-        isolation = prepare_isolation(root, run_id, create_branch=True)
+        isolation = prepare_isolation(
+            root,
+            run_id,
+            create_branch=True,
+            mode=isolation_mode,
+            worktree_root=worktree_root,
+        )
         iso_sec = round(time.perf_counter() - t_iso, 3)
         stage_timings_sec["stage0_isolate"] = round(stage_timings_sec.get("stage0_isolate", 0.0) + iso_sec, 3)
         _emit_event(
@@ -272,10 +296,13 @@ def run_autonomous_task(
             ok=bool(isolation["isolated"]),
             duration_ms=iso_sec * 1000,
             detail=isolation.get("detail"),
-            data={"branch": isolation.get("branch")},
+            data={"branch": isolation.get("branch"), "worktree_path": isolation.get("worktree_path")},
         )
         if not isolation["isolated"]:
             return finish(False, "isolation_failed", "stage0_isolate", isolation.get("detail", isolation["status"]))
+        if isolation.get("worktree_path"):
+            exec_root = Path(isolation["worktree_path"]).resolve()
+            base_info["worktree_path"] = exec_root.as_posix()
 
     if step_executor is None:
         return finish(
@@ -295,8 +322,12 @@ def run_autonomous_task(
                 "engine": engine_id,
                 "task": cleaned_task,
                 "project_root": root.as_posix(),
+                "worktree_path": exec_root.as_posix() if exec_root != root else None,
                 "profile": profile,
                 "knowledge_prompt": knowledge_prompt,
+                "role": role,
+                "role_prompt": role_prompt,
+                "studio": studio,
                 "read_only": True,
                 "allowed_paths": [],
             },
@@ -361,10 +392,15 @@ def run_autonomous_task(
                         "engine": engine_id,
                         "task": cleaned_task,
                         "project_root": root.as_posix(),
+                        "worktree_path": exec_root.as_posix() if exec_root != root else None,
                         "profile": profile,
                         "knowledge_prompt": knowledge_prompt,
                         "plan": plan_res,
-                        "allowed_paths": effective_allow,
+                        "role": role,
+                        "role_prompt": role_prompt,
+                        "studio": studio,
+                        "read_only": read_only_role,
+                        "allowed_paths": [] if read_only_role else effective_allow,
                         "compile_errors": last_compile_errors,
                         "qa_defects": last_qa_defects,
                     },
@@ -391,7 +427,12 @@ def run_autonomous_task(
             )
 
             for path in step_touched:
-                allowed, reason = check_write_path(root, path, allowed_paths=effective_allow, guardrail=guardrail)
+                allowed, reason = check_write_path(
+                    exec_root,
+                    path,
+                    allowed_paths=[] if read_only_role else effective_allow,
+                    guardrail=guardrail,
+                )
                 if not allowed:
                     _emit_event(
                         "stage2_guardrail",
@@ -488,15 +529,18 @@ def run_autonomous_task(
             "engine": engine_id,
             "task": cleaned_task,
             "project_root": root.as_posix(),
+            "worktree_path": exec_root.as_posix() if exec_root != root else None,
             "touched_paths": list(dict.fromkeys(touched_paths)),
             "test_results": test_res,
+            "role": role,
+            "studio": studio,
             "read_only": True,
         }
         t_qa = time.perf_counter()
         if qa_checker is not None:
             qa_res = qa_checker(qa_ctx)
         elif enable_static_qa:
-            qa_res = scan_touched_files(root, qa_ctx["touched_paths"], engine=engine_id, profile=profile)
+            qa_res = scan_touched_files(exec_root, qa_ctx["touched_paths"], engine=engine_id, profile=profile)
         else:
             qa_res = {"ok": True, "defects": []}
         qa_sec = round(time.perf_counter() - t_qa, 3)
@@ -611,7 +655,7 @@ def default_executors_dir(executors_dir: str | Path | None = None) -> Path:
 
 
 def available_preset_executors() -> tuple[str, ...]:
-    builtin = ("claude", "codex")
+    builtin = ("claude", "codex", "antigravity", "agy")
     extras = tuple(sorted(_load_local_executors().keys()))
     return builtin + tuple(name for name in extras if name not in builtin)
 
@@ -646,6 +690,56 @@ def _load_local_executors(
     return found
 
 
+def _build_cli_executor_cmd(
+    preset: str,
+    exe: str,
+    stage: str,
+    prompt: str,
+    *,
+    stage_model: str | None = None,
+    read_only: bool = False,
+) -> list[str]:
+    is_ro = bool(read_only or stage in ("plan", "verify"))
+    if preset == "claude":
+        cmd = [exe, "-p", "--output-format", "json"]
+        if stage_model:
+            cmd.extend(["--model", stage_model])
+        return cmd
+    if preset == "agy":
+        # 不传 --disable-slash-commands：实测 agy 1.6.1 下该标志会让 --mode plan 失效。
+        cmd = [exe, "-p", prompt, "--mode", "plan" if is_ro else "auto", "--output-format", "json"]
+        if not is_ro:
+            cmd.append("--sandbox")
+        if stage_model:
+            cmd.extend(["--model", stage_model])
+        return cmd
+    cmd = [exe, "exec", "-"]
+    if stage_model:
+        cmd.extend(["-m", stage_model])
+    return cmd
+
+
+def _build_cli_executor_prompt(stage: str, context: dict[str, Any]) -> str:
+    parts = [f"You are executing stage `{stage}` of game-expert-agent (engine={context.get('engine', 'generic')})."]
+    if context.get("role"):
+        parts.append(f"Role: {context['role']} (studio={context.get('studio') or 'default'})")
+    if context.get("role_prompt"):
+        parts.append(str(context["role_prompt"]))
+    if stage == "verify":
+        parts.append(
+            "You are strictly read-only. Return ONLY one JSON object with keys: "
+            "ok (bool), approved (bool), reason (str), summary (str)."
+        )
+    else:
+        parts.append(
+            "Return ONLY one JSON object with keys: "
+            "allowed_paths (list[str]), touched_paths (list[str]), "
+            "needs_clarification (bool), questions (list[str]), summary (str)."
+        )
+    parts.append(f"Context:\n{json.dumps(context, ensure_ascii=False)}")
+    return "\n\n".join(parts)
+
+
 def build_preset_step_executor(
     preset: str,
     project_path: str | Path,
@@ -659,7 +753,16 @@ def build_preset_step_executor(
     if local_factory is not None:
         return local_factory(project_path, binary=binary, stage_models=stage_models, models_config=models_config)
 
-    if normalized not in ("claude", "codex"):
+    if normalized == "antigravity":
+        from game_expert_agent.executors.antigravity_sdk import build_antigravity_step_executor
+
+        return build_antigravity_step_executor(
+            project_path,
+            stage_models=stage_models,
+            models_config=models_config,
+        )
+
+    if normalized not in ("claude", "codex", "agy"):
         raise ValueError(f"不支持的预设执行器：{preset}（可选：{' / '.join(available_preset_executors())}）")
 
     exe = _locate_cli_binary(normalized, binary)
@@ -669,24 +772,14 @@ def build_preset_step_executor(
     def execute(stage: str, context: dict[str, Any]) -> dict[str, Any]:
         raw_model = resolved_cfg.get(stage) or resolved_cfg.get("default")
         stage_model = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else None
-        prompt = (
-            f"You are executing stage `{stage}` of game-expert-agent (engine={context.get('engine', 'generic')}).\n"
-            "Return ONLY one JSON object with keys: "
-            "allowed_paths (list[str]), touched_paths (list[str]), "
-            "needs_clarification (bool), questions (list[str]), summary (str).\n\n"
-            f"Context:\n{json.dumps(context, ensure_ascii=False)}"
-        )
-        if normalized == "claude":
-            cmd = [exe, "-p", "--output-format", "json"]
-            if stage_model:
-                cmd.extend(["--model", stage_model])
-        else:
-            cmd = [exe, "exec", "-"]
-            if stage_model:
-                cmd.extend(["-m", stage_model])
+        is_ro = bool(context.get("read_only")) or stage in ("plan", "verify")
+        run_cwd = Path(context.get("worktree_path") or cwd).resolve()
+        prompt = _build_cli_executor_prompt(stage, context)
+        cmd = _build_cli_executor_cmd(normalized, exe, stage, prompt, stage_model=stage_model, read_only=is_ro)
+        stdin_text = None if normalized == "agy" else prompt
 
         proc = subprocess.run(
-            cmd, input=prompt, text=True, encoding="utf-8", errors="replace", capture_output=True, cwd=cwd, check=False
+            cmd, input=stdin_text, text=True, encoding="utf-8", errors="replace", capture_output=True, cwd=run_cwd, check=False
         )
         if proc.returncode != 0:
             raise RuntimeError(f"{normalized} 退出异常（code={proc.returncode}）：{proc.stderr.strip()}")
@@ -697,6 +790,17 @@ def build_preset_step_executor(
                 if "cost_usd" not in parsed and envelope.get("total_cost_usd") is not None:
                     parsed["cost_usd"] = float(envelope["total_cost_usd"])
                 return parsed
+            return envelope
+        if normalized == "agy":
+            envelope = _extract_json_object(proc.stdout)
+            resp_text = envelope.get("response")
+            if isinstance(resp_text, str) and resp_text.strip():
+                return _extract_json_object(resp_text)
+            denied = envelope.get("denied_actions")
+            if denied:
+                raise RuntimeError(f"agy 无头模式权限被拒（denied_actions={denied}）：{proc.stderr.strip()}")
+            if "response" in envelope and isinstance(resp_text, str):
+                return _extract_json_object(resp_text)
             return envelope
         return _extract_json_object(proc.stdout)
 
@@ -711,6 +815,12 @@ def _locate_cli_binary(name: str, explicit: str | None) -> str:
         return str(path)
     if found := shutil.which(name):
         return found
+    if name == "agy":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            agy_bin = Path(local_app_data) / "agy" / "bin" / "agy.exe"
+            if agy_bin.is_file():
+                return str(agy_bin)
     local_bin = Path.home() / ".local" / "bin" / f"{name}.exe"
     if local_bin.is_file():
         return str(local_bin)

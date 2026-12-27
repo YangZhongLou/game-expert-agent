@@ -1,6 +1,6 @@
 # game-expert-agent
 
-面向**全引擎游戏项目**（Unity、Unreal Engine、Godot、Cocos Creator、Three.js / R3F，以及 Bevy / Defold / LÖVE / Phaser / Babylon.js / 自研引擎）的**薄底座工程化外骨骼（Autonomous Engineering Harness）**、**伴生 L0 救援 MCP** 与 **跨 IDE 一键安装套件**（v0.1.0）。
+面向**全引擎游戏项目**（Unity、Unreal Engine、Godot、Cocos Creator、Three.js / R3F，以及 Bevy / Defold / LÖVE / Phaser / Babylon.js / 自研引擎）的**薄底座工程化外骨骼（Autonomous Engineering Harness）**、**伴生 L0 救援 MCP** 与 **跨 IDE 一键安装套件**（v0.2.0，新增多 Agent 波次编排层）。
 
 它基于 `unity-expert-agent` 的成熟工程实践泛化而来，采用 **“1 套引擎无关核心 + 薄引擎适配器注册表 + 声明式 `.game-agent/engine.yaml` 兜底 + 本机 Python 插件扩展”** 架构：
 
@@ -53,7 +53,7 @@ protected_wipe_roots: [src, assets, content]
 
 如需深度定制，可将实现 `ENGINE_ADAPTERS` 的 Python 模块放到 `~/.game-agent/engines/*.py`（或通过 `GAME_AGENT_ENGINES_DIR` 指定）。
 
-## 伴生 L0 MCP 工具（7 个）
+## 伴生 L0 与编排 MCP 工具（10 个）
 
 服务名固定为 `game_expert_agent`（Stdio 模式，通过 `game-agent mcp-serve` 启动）：
 
@@ -66,6 +66,9 @@ protected_wipe_roots: [src, assets, content]
 | `game_qa_scan` | 是 | 按引擎运行确定性静态 QA 审查 |
 | `game_run_autonomous_task` | 否 | 唤起 5 阶段无人值守闭环（`dry_run=True` 仅执行预检） |
 | `game_author_skill_or_rule` | 否 | 安全校验后新建或更新自建技能/规则（支持 `engine` 与 `scope` 路由） |
+| `game_release_check` | 是 | 机检 Gate A/B/C/D 上线门禁与 RC 冻结过渡条件 |
+| `game_orchestrator_status` | 是 | 只读汇总多 Agent 波次状态、人工卡点与下波并发队列 |
+| `game_run_wave` | 否 | 规划或运行多 Agent 并行波次（默认 `dry_run=True` 且不自动合线） |
 
 ## 跨 IDE 安装与常用 CLI
 

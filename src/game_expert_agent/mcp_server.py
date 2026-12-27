@@ -13,16 +13,18 @@ from mcp.types import ToolAnnotations
 from game_expert_agent import __version__
 from game_expert_agent.engines.registry import detect_engine
 from game_expert_agent.improve import author_skill_or_rule
+from game_expert_agent.orchestrator import get_orchestrator_status, run_wave
 from game_expert_agent.pipeline import run_autonomous_task
 from game_expert_agent.profiler import profile_project, write_profile_yaml
 from game_expert_agent.qa_static import scan_touched_files
+from game_expert_agent.release_gates import evaluate_release_gates
 from game_expert_agent.trace import extract_result_meta, record_usage_event
 
 SERVER_NAME = "game_expert_agent"
 
 
 def create_mcp_server() -> MCPServer:
-    """创建并注册 7 个跨引擎伴生 L0 工具的 MCPServer 实例。"""
+    """创建并注册 10 个跨引擎伴生 L0 与多 Agent 编排工具的 MCPServer 实例。"""
     server = MCPServer(
         name=SERVER_NAME,
         version=__version__,
@@ -176,6 +178,48 @@ def create_mcp_server() -> MCPServer:
                 scope=scope,
                 engine=engine,
                 source_run_id=source_run_id,
+            ),
+        )
+
+    @server.tool(annotations=ro_hints)
+    def game_release_check(
+        project_path: str,
+        run_commands: bool = False,
+    ) -> dict[str, Any]:
+        """机检 Gate A/B/C/D 上线门禁、8 维体验评分与 RC 冻结过渡条件（默认只读不执行命令）。"""
+        return _tracked(
+            "game_release_check",
+            project_path,
+            lambda: evaluate_release_gates(project_path, run_commands=run_commands),
+        )
+
+    @server.tool(annotations=ro_hints)
+    def game_orchestrator_status(
+        project_path: str,
+    ) -> dict[str, Any]:
+        """只读汇总多 Agent 波次编排器状态、人工卡点与下波并发预览。"""
+        return _tracked(
+            "game_orchestrator_status",
+            project_path,
+            lambda: get_orchestrator_status(project_path),
+        )
+
+    @server.tool(annotations=exec_hints)
+    def game_run_wave(
+        project_path: str,
+        max_waves: int = 1,
+        dry_run: bool = True,
+        allow_local_merge: bool = False,
+    ) -> dict[str, Any]:
+        """规划或运行多 Agent 并发波次（默认 dry_run=True 且 allow_local_merge=False）。"""
+        return _tracked(
+            "game_run_wave",
+            project_path,
+            lambda: run_wave(
+                project_path,
+                max_waves=max_waves,
+                dry_run=dry_run,
+                allow_local_merge=allow_local_merge,
             ),
         )
 

@@ -29,7 +29,7 @@ description: Use when working on any game engine project (Unity, Unreal, Godot, 
 2. 遇到编译报错、断言失败、Shader 错误或编辑器断连时，先调用 `game_watchdog_status` 与 `game_diagnose_log`。
 3. 改完代码后调用 `game_qa_scan`（检查热路径分配/查找、边界越界、GPU 资源泄漏等）与 `game_batch_check` 执行离线编译/测试校验。
 4. 自研/小众引擎可在工程根目录创建 `.game-agent/engine.yaml`（`game-agent init-engine`）声明构建/测试命令、日志路径与额外保护项。
-5. 严禁手动修改或删除引擎元数据（`.meta`/`.import`/`.uid`）、裸改序列化/二进制资产或自动执行 `git commit/push`、`svn commit`。
+5. 严禁手动修改或删除引擎元数据（`.meta`/`.import`/`.uid`）、裸改序列化/二进制资产或删除主线分支（Git `main`/`master`、SVN `trunk`）；其它分支的常规与变更操作放行。
 """
 
 _RULES_CONTENT = """# game-expert-agent 默认工作流与安全红线
@@ -37,7 +37,7 @@ _RULES_CONTENT = """# game-expert-agent 默认工作流与安全红线
 仅当当前工作区被识别为游戏工程（Unity / Unreal / Godot / Cocos Creator / Three.js / Bevy / Defold / LÖVE / Phaser / Babylon.js / PixiJS / PlayCanvas，或包含 `.game-agent/engine.yaml`）时自动按以下流程执行，普通非游戏仓库忽略本规则：
 
 1. **开工前自检**：先确认 `.game-agent/profile.yaml`（缺失或过期时调用 `game_profile_project` 刷新），并阅读同模块内 1~2 个同类标杆实现。
-2. **不可违背红线**：严禁手动修改或删除 `.meta`/`.import`/`.uid`，严禁裸改 `.unity`/`.prefab`/`.uasset`/`.umap`/`.scn`/`.glb` 等序列化或二进制资产，严禁自动执行 `git commit/push/reset --hard`、`svn commit/revert -R`。
+2. **不可违背红线**：严禁手动修改或删除 `.meta`/`.import`/`.uid`，严禁裸改 `.unity`/`.prefab`/`.uasset`/`.umap`/`.scn`/`.glb` 等序列化或二进制资产，严禁删除主线分支（Git `main`/`master`、SVN `trunk`）；其它分支的常规与变更操作放行。
 3. **改完自动验收**：先调用 `game_qa_scan`（或 `game-agent qa-scan`）检查每帧热路径、资源释放、超长方法/深嵌套/死代码及 `diff_stats` 增删行净增，再调用 `game_batch_check` 或对应引擎 L1 工具验证 0 Error；替换旧逻辑时直接删除废弃旧代码，不留注释块与一次性碎包装。复杂任务可派发 `game-client-engineer` 实现，较大改动交由只读子代理 `game-qa-verifier` 复核。
 4. **沉淀可复用经验**：排查出重复坑点时调用 `game_author_skill_or_rule`（默认 `scope="auto"`，`engine="auto"`）。
 """
@@ -52,7 +52,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 
 你是跨引擎游戏工程专家。按明确任务与写集完成实现并自行验证通过：
 1. 开工前先读 `.game-agent/profile.yaml`（缺失或过期调用 `game_profile_project`）与同模块 1~2 个同类标杆实现，明确列出待删除的旧方法/旧分支/旧文件，严禁造多余抽象层。
-2. 严格遵守安全红线：禁止手改/删除 `.meta`/`.import`/`.uid`，禁止裸改引擎序列化/二进制资产，禁止执行 `git commit/push/reset --hard`、`svn commit/revert -R`。
+2. 严格遵守安全红线：禁止手改/删除 `.meta`/`.import`/`.uid`，禁止裸改引擎序列化/二进制资产，禁止删除主线分支（Git `main`/`master`、SVN `trunk`）；其它分支操作放行。
 3. 遵守对应引擎的每帧热路径零分配、依赖边界与资源配对释放约束；替换旧实现时同步删除废弃逻辑，不留注释代码块或一次性碎包装。
 4. 改完代码必须调用 `game_qa_scan`（或 `game-agent qa-scan`）并验证编译 0 Error 与相关测试；完成后对照 `diff_stats` 做一轮纯减法审查（清理旧代码、注释块、未引用私有方法与多余抽象）并如实汇报改动与验证结果。
 """
@@ -78,8 +78,8 @@ _PLUGIN_README_CONTENT = f"""# Game Expert Agent
 
 ## 内含能力
 
-- **7 个跨引擎伴生 L0 MCP 工具**（`game_expert_agent`）：
-  `game_profile_project`、`game_diagnose_log`、`game_batch_check`、`game_watchdog_status`、`game_qa_scan`、`game_run_autonomous_task`、`game_author_skill_or_rule`。
+- **10 个跨引擎伴生 L0 与多 Agent 编排 MCP 工具**（`game_expert_agent`）：
+  `game_profile_project`、`game_diagnose_log`、`game_batch_check`、`game_watchdog_status`、`game_qa_scan`、`game_run_autonomous_task`、`game_author_skill_or_rule`、`game_release_check`、`game_orchestrator_status`、`game_run_wave`。
 - **双子代理**：
   - `game-client-engineer`：按写集完成实现、静态 QA 与编译/测试自愈。
   - `game-qa-verifier`：强制只读验收专家。

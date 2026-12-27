@@ -18,10 +18,28 @@ _META_MUTATION_CMDS = frozenset(
     {"rm", "del", "erase", "remove-item", "ri", "mv", "move", "move-item", "ren", "rename-item"}
 )
 _GLOBAL_SIDECARS = frozenset({".meta", ".import", ".uid"})
-_GIT_BLOCKED_SUBCMDS = frozenset({"commit", "push", "rebase"})
-_SVN_BLOCKED_SUBCMDS = frozenset({"commit", "ci", "delete", "del", "rm"})
+_PROTECTED_MAIN_BRANCHES = frozenset({"main", "master"})
+_SVN_DELETE_SUBCMDS = frozenset({"delete", "del", "remove", "rm"})
 _GIT_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+_GIT_PUSH_VALUE_FLAGS = frozenset({"-o", "--push-option", "--repo", "--receive-pack", "--exec"})
+_GIT_UPDATE_REF_VALUE_FLAGS = frozenset({"-m"})
 _SVN_VALUE_FLAGS = frozenset({"--config-dir", "--config-option", "--username", "--password"})
+_SVN_DELETE_VALUE_FLAGS = frozenset(
+    {
+        "-m",
+        "--message",
+        "-F",
+        "--file",
+        "--encoding",
+        "--with-revprop",
+        "--editor-cmd",
+        "--targets",
+        "--username",
+        "--password",
+        "--config-dir",
+        "--config-option",
+    }
+)
 
 
 def check_write_path(
@@ -304,30 +322,111 @@ def _check_command_segment(
 
 def _check_git(args: list[str]) -> tuple[bool, str]:
     subcmd, rest = _split_subcommand(args, _GIT_VALUE_FLAGS)
-    if subcmd in _GIT_BLOCKED_SUBCMDS:
-        return False, f"禁止执行 `git {subcmd}`（改动保留在隔离分支交人工审阅）"
-    if subcmd == "reset" and "--hard" in rest:
-        return False, "禁止执行 `git reset --hard`"
-    if subcmd == "clean" and any(_is_force_flag(a) for a in rest):
-        return False, "禁止执行带强制标志的 `git clean`"
-    if subcmd == "checkout" and ("--" in rest or "." in rest):
-        return False, "禁止执行 `git checkout --` 或 `git checkout .` 丢弃改动"
-    if subcmd == "restore" and (
-        "--worktree" in rest or "-W" in rest or ("--staged" not in rest and "-S" not in rest)
-    ):
-        return False, "禁止执行 `git restore` 丢弃工作区改动"
-    if subcmd == "branch" and "-D" in rest:
-        return False, "禁止执行 `git branch -D` 强制删分支"
+    if subcmd == "branch":
+        return _check_git_branch_delete(rest)
+    if subcmd == "push":
+        return _check_git_push_delete(rest)
+    if subcmd == "update-ref":
+        flags, positionals = _parse_subcmd_args(rest, _GIT_UPDATE_REF_VALUE_FLAGS)
+        if _has_short_flag(flags, "d") and positionals:
+            branch = _normalize_git_branch(positionals[0])
+            if branch in _PROTECTED_MAIN_BRANCHES:
+                return False, f"禁止通过 `git update-ref` 删除主线分支 `{branch}`"
+    return True, "ok"
+
+
+def _check_git_branch_delete(rest: list[str]) -> tuple[bool, str]:
+    flags, positionals = _parse_subcmd_args(rest, frozenset())
+    if "--delete" not in flags and not _has_short_flag(flags, "dD"):
+        return True, "ok"
+    is_remote = "--remotes" in flags or "--all" in flags or _has_short_flag(flags, "ra")
+    for target in positionals:
+        branch = _normalize_git_branch(target, is_remote=is_remote)
+        if branch in _PROTECTED_MAIN_BRANCHES:
+            return False, f"禁止通过 `git branch` 删除主线分支 `{branch}`"
+    return True, "ok"
+
+
+def _check_git_push_delete(rest: list[str]) -> tuple[bool, str]:
+    flags, positionals = _parse_subcmd_args(rest, _GIT_PUSH_VALUE_FLAGS)
+    has_delete = "--delete" in flags or any(
+        f.startswith("-") and not f.startswith("--") and not f.startswith("-o") and "d" in f[1:]
+        for f in flags
+    )
+    has_repo_flag = any(f == "--repo" or f.startswith("--repo=") for f in flags)
+    refspecs = positionals if has_repo_flag or len(positionals) < 2 else positionals[1:]
+    for spec in refspecs:
+        cleaned = spec.lstrip("+")
+        if not has_delete and not cleaned.startswith(":"):
+            continue
+        branch = _normalize_git_branch(cleaned.lstrip(":"))
+        if branch in _PROTECTED_MAIN_BRANCHES:
+            return False, f"禁止通过 `git push` 删除远程主线分支 `{branch}`"
     return True, "ok"
 
 
 def _check_svn(args: list[str]) -> tuple[bool, str]:
     subcmd, rest = _split_subcommand(args, _SVN_VALUE_FLAGS)
-    if subcmd in _SVN_BLOCKED_SUBCMDS:
-        return False, f"禁止执行 `svn {subcmd}`"
-    if subcmd == "revert" and any(a in ("-R", "--recursive") for a in rest):
-        return False, "禁止执行递归 `svn revert -R`"
+    if subcmd in _SVN_DELETE_SUBCMDS:
+        _, positionals = _parse_subcmd_args(rest, _SVN_DELETE_VALUE_FLAGS)
+        if any(_is_svn_trunk_target(target) for target in positionals):
+            return False, "禁止通过 `svn delete` 删除主线 `trunk`"
     return True, "ok"
+
+
+def _parse_subcmd_args(args: list[str], value_flags: frozenset[str]) -> tuple[list[str], list[str]]:
+    flags: list[str] = []
+    positionals: list[str] = []
+    index = 0
+    after_double_dash = False
+    while index < len(args):
+        token = args[index]
+        if after_double_dash:
+            positionals.append(token)
+            index += 1
+            continue
+        if token == "--":
+            after_double_dash = True
+            index += 1
+            continue
+        if token in value_flags:
+            flags.append(token)
+            index += 2 if index + 1 < len(args) else 1
+            continue
+        if token.startswith("-"):
+            flags.append(token)
+            index += 1
+            continue
+        positionals.append(token)
+        index += 1
+    return flags, positionals
+
+
+def _has_short_flag(flags: list[str], chars: str) -> bool:
+    return any(f.startswith("-") and not f.startswith("--") and any(ch in f[1:] for ch in chars) for f in flags)
+
+
+def _normalize_git_branch(ref: str, *, is_remote: bool = False) -> str:
+    cleaned = ref.strip().lower()
+    if cleaned.startswith("refs/heads/"):
+        return cleaned[len("refs/heads/") :]
+    if cleaned.startswith("refs/remotes/"):
+        remote_ref = cleaned[len("refs/remotes/") :]
+        return remote_ref.split("/", 1)[1] if "/" in remote_ref else remote_ref
+    if is_remote and "/" in cleaned:
+        return cleaned.split("/", 1)[1]
+    return cleaned
+
+
+def _is_svn_trunk_target(target: str) -> bool:
+    normalized = target.strip().replace("\\", "/")
+    # 剥离 SVN peg 版本号（如 trunk@HEAD），避免绕过主线名称比对。
+    normalized = re.sub(r"@[^/]*$", "", normalized).rstrip("/").lower()
+    if not normalized:
+        return False
+    if normalized.startswith(("branches/", "tags/")) or "/branches/" in normalized or "/tags/" in normalized:
+        return False
+    return normalized.rsplit("/", 1)[-1] == "trunk"
 
 
 def _split_subcommand(args: list[str], value_flags: frozenset[str]) -> tuple[str, list[str]]:
@@ -342,10 +441,6 @@ def _split_subcommand(args: list[str], value_flags: frozenset[str]) -> tuple[str
             continue
         return token.lower(), args[index + 1 :]
     return "", []
-
-
-def _is_force_flag(arg: str) -> bool:
-    return arg == "--force" or (arg.startswith("-") and not arg.startswith("--") and "f" in arg[1:])
 
 
 def _is_destructive_wipe(cmd: str, args: list[str], wipe_roots: frozenset[str]) -> bool:

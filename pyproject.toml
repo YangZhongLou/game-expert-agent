@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "game-expert-agent"
-version = "0.1.0"
+version = "0.2.0"
 description = "Multi-engine autonomous engineering harness, L0 recovery MCP, and cross-IDE installer for Unity, Unreal, Godot, Cocos Creator, Three.js, and custom game engines."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,6 +17,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+]
+antigravity = [
+    "google-antigravity>=0.1.0",
 ]
 
 [project.scripts]

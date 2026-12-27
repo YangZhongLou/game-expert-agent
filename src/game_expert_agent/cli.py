@@ -30,6 +30,12 @@ from game_expert_agent.improve import (
 )
 from game_expert_agent.installer import install_targets, run_doctor, uninstall_targets
 from game_expert_agent.mcp_server import run_stdio_server
+from game_expert_agent.orchestrator import (
+    approve_action,
+    build_independent_verifier,
+    get_orchestrator_status,
+    run_wave,
+)
 from game_expert_agent.pipeline import (
     DEFAULT_MAX_COMPILE_RETRIES,
     DEFAULT_MAX_QA_REWORKS,
@@ -41,6 +47,7 @@ from game_expert_agent.pipeline import (
 )
 from game_expert_agent.profiler import profile_project, write_profile_yaml
 from game_expert_agent.qa_static import scan_touched_files
+from game_expert_agent.release_gates import evaluate_release_gates
 from game_expert_agent.session_hook import evaluate_session_start_payload
 from game_expert_agent.trace import (
     extract_result_meta,
@@ -75,6 +82,10 @@ def main(argv: list[str] | None = None) -> int:
         "uninstall": _cmd_uninstall,
         "doctor": _cmd_doctor,
         "stats": _cmd_stats,
+        "release-check": _cmd_release_check,
+        "wave": _cmd_wave,
+        "approve": _cmd_approve,
+        "orchestrator-status": _cmd_orchestrator_status,
     }
     handler = handlers.get(args.command)
     if handler is None:
@@ -234,6 +245,37 @@ def _build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("--engine", dest="engine_filter")
     p_stats.add_argument("--usage-log")
     p_stats.add_argument("--json", action="store_true", help="输出 JSON 格式")
+
+    p_rc = sub.add_parser("release-check", help="机检 Gate A/B/C/D 上线门禁与 RC 冻结条件")
+    p_rc.add_argument("project_path", help="游戏工程根目录")
+    p_rc.add_argument("--run-commands", action="store_true", help="执行 Gate A 中绑定的检查命令")
+    p_rc.add_argument("--json", action="store_true", help="输出 JSON 格式")
+
+    p_wave = sub.add_parser("wave", help="规划或执行多 Agent 并行波次（默认 dry-run=False 且未授权不合线）")
+    p_wave.add_argument("project_path", help="游戏工程根目录")
+    p_wave.add_argument("--max-waves", type=int, default=1)
+    p_wave.add_argument("--dry-run", action="store_true")
+    p_wave.add_argument("--allow-local-merge", action="store_true", help="允许确定性编排器合入本地集成分支")
+    p_wave.add_argument("--verify-mode", choices=("none", "static", "full"), default="static", help="独立复验强度")
+    p_wave.add_argument("--executor", choices=preset_executors)
+    p_wave.add_argument("--stage-model", action="append", dest="stage_models")
+    p_wave.add_argument("--models-config")
+    p_wave.add_argument("--json", action="store_true", help="输出 JSON 格式")
+
+    p_app = sub.add_parser("approve", help="执行显式人工审批（审美拍板/熔断恢复/RC 冻结/试玩完成/Gate D）")
+    p_app.add_argument("project_path", help="游戏工程根目录")
+    p_app.add_argument("--ticket", dest="ticket_id")
+    p_app.add_argument("--art", action="store_true", help="批准指定工单审美源稿")
+    p_app.add_argument("--clear-escalation", action="store_true", help="解除指定工单升级熔断")
+    p_app.add_argument("--rc-freeze", action="store_true", help="确认进入 rc_freeze 特性冻结阶段")
+    p_app.add_argument("--playtest-done", action="store_true", help="确认完成真人试玩并恢复波次")
+    p_app.add_argument("--gate-d", action="store_true", help="签署 Gate D 真人终验与发行放行")
+    p_app.add_argument("--note", default="")
+    p_app.add_argument("--json", action="store_true", help="输出 JSON 格式")
+
+    p_ost = sub.add_parser("orchestrator-status", help="查看多 Agent 波次编排器状态与下波预览")
+    p_ost.add_argument("project_path", help="游戏工程根目录")
+    p_ost.add_argument("--json", action="store_true", help="输出 JSON 格式")
 
     return parser
 
@@ -715,6 +757,96 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         print("引擎识别回落 generic：")
         for row in summary["generic_fallbacks"][:8]:
             print(f"  - {row['project']} (sub={row['sub_engine']}, reason={row['reason']}): {row['count']}")
+    return 0
+
+
+def _cmd_release_check(args: argparse.Namespace) -> int:
+    result = evaluate_release_gates(args.project_path, run_commands=args.run_commands)
+    if args.json:
+        _print_json(result)
+    else:
+        if not result.get("configured"):
+            print(result.get("message", "未配置 release-gates.yaml"))
+            return 2
+        exp = result["experience"]
+        print(
+            f"phase={result['phase']} wave={exp['latest_wave']} score={exp['total_score']}/100 "
+            f"open={exp['open_by_severity']} rc_ready={result['rc_transition_ready']} release_ready={result['release_ready']}"
+        )
+        for gk, gv in result["gates"].items():
+            print(f"  - {gk}: {gv['status']} (auto_pass={gv['auto_pass']})")
+    if not result.get("configured"):
+        return 2
+    return 0
+
+
+def _cmd_wave(args: argparse.Namespace) -> int:
+    step_exec = None
+    if args.executor and not args.dry_run:
+        stage_models = _parse_stage_model_args(args.stage_models)
+        step_exec = build_preset_step_executor(
+            args.executor,
+            args.project_path,
+            stage_models=stage_models,
+            models_config=args.models_config,
+        )
+    ind_verifier = None
+    if not args.dry_run and args.verify_mode != "none":
+        ind_verifier = build_independent_verifier(
+            args.project_path,
+            step_executor=step_exec,
+            run_manifest_verify=(args.verify_mode == "full"),
+        )
+    result = run_wave(
+        args.project_path,
+        max_waves=args.max_waves,
+        dry_run=args.dry_run,
+        allow_local_merge=args.allow_local_merge,
+        step_executor=step_exec,
+        independent_verifier=ind_verifier,
+    )
+    if args.json:
+        _print_json(result)
+    else:
+        print(f"status={result.get('status')} phase={result.get('phase')} paused={result.get('paused_reason')}")
+        if result.get("plan"):
+            picked = [t["id"] for t in result["plan"]["selected_tickets"]]
+            print(f"selected={picked} skipped={len(result['plan']['skipped_tickets'])}")
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_approve(args: argparse.Namespace) -> int:
+    try:
+        result = approve_action(
+            args.project_path,
+            ticket_id=args.ticket_id,
+            approve_art=args.art,
+            clear_escalation=args.clear_escalation,
+            approve_rc_freeze=args.rc_freeze,
+            resume_playtest=args.playtest_done,
+            approve_gate_d=args.gate_d,
+            note=args.note,
+        )
+    except ValueError as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        _print_json(result)
+    else:
+        print(f"approved: {', '.join(result['actions'])}")
+    return 0
+
+
+def _cmd_orchestrator_status(args: argparse.Namespace) -> int:
+    result = get_orchestrator_status(args.project_path)
+    if args.json:
+        _print_json(result)
+    else:
+        print(
+            f"phase={result['phase']} wave_index={result['wave_index']} "
+            f"branch={result['integration_branch']} green_streak={result['consecutive_green_waves']} "
+            f"paused={result['paused_reason']} rc_proposed={result['rc_freeze_proposed']}"
+        )
     return 0
 
 

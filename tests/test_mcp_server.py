@@ -18,7 +18,7 @@ def _extract(call_result: Any) -> dict[str, Any]:
     return json.loads(call_result.content[0].text)
 
 
-def test_mcp_server_registers_seven_tools() -> None:
+def test_mcp_server_registers_ten_tools() -> None:
     server = create_mcp_server()
     tools = asyncio.run(server.list_tools())
     by_name = {t.name: t for t in tools}
@@ -31,8 +31,11 @@ def test_mcp_server_registers_seven_tools() -> None:
         "game_qa_scan",
         "game_run_autonomous_task",
         "game_author_skill_or_rule",
+        "game_release_check",
+        "game_orchestrator_status",
+        "game_run_wave",
     }
-    for ro in ("game_diagnose_log", "game_watchdog_status", "game_qa_scan"):
+    for ro in ("game_diagnose_log", "game_watchdog_status", "game_qa_scan", "game_release_check", "game_orchestrator_status"):
         assert by_name[ro].annotations is not None
         assert by_name[ro].annotations.read_only_hint is True
 
@@ -58,7 +61,7 @@ def test_mcp_server_real_stdio_multi_engine(tmp_path: Path) -> None:
     async def exercise() -> None:
         async with Client(params) as client:
             tools_res = await client.list_tools()
-            assert len(tools_res.tools) == 7
+            assert len(tools_res.tools) == 10
 
             prof = _extract(await client.call_tool("game_profile_project", {"project_path": str(three)}))
             assert prof["engine"] == "threejs"

@@ -64,13 +64,17 @@ def test_engine_yaml_guardrails_are_additive_only(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        "git commit -m 'bad'",
-        "git -c user.name=bot push origin main",
-        "git reset --hard HEAD",
-        "git restore Assets/A.cs",
-        "git checkout .",
-        "svn commit -m 'bad'",
-        "svn revert -R Assets",
+        "git branch -d main",
+        "git branch -D master",
+        "git branch --delete refs/heads/main",
+        "git branch -rd origin/main",
+        "git -c user.name=bot push origin --delete main",
+        "git push -d origin master",
+        "git push origin :main",
+        "git push origin +:refs/heads/master",
+        "git update-ref -d refs/heads/main",
+        "svn delete https://svn.example.com/repo/trunk -m 'bad'",
+        "svn rm ^/trunk",
         "rm Assets/A.cs.meta",
         "rm sprites/hero.png.import",
         "rm -rf Assets",
@@ -79,6 +83,33 @@ def test_engine_yaml_guardrails_are_additive_only(tmp_path: Path) -> None:
 def test_shell_guard_blocks_dangerous(command: str) -> None:
     allowed, _ = check_shell_command(command)
     assert allowed is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit -m 'ok'",
+        "git push origin main",
+        "git push -f origin feat/a",
+        "git push origin --delete feat/a",
+        "git push origin :feat/a",
+        "git reset --hard HEAD",
+        "git clean -fd",
+        "git checkout .",
+        "git restore Assets/A.cs",
+        "git branch -D feat/a",
+        "git branch -D feature/main",
+        "git branch -rd origin/feat/a",
+        "git --version",
+        "svn commit -m 'ok'",
+        "svn revert -R Assets",
+        "svn delete https://svn.example.com/repo/branches/feat-1 -m 'trunk'",
+        "svn delete https://svn.example.com/repo/trunk/Assets/old.cs -m 'rm file'",
+    ],
+)
+def test_shell_guard_allows_non_main_and_normal_vcs(command: str) -> None:
+    allowed, reason = check_shell_command(command)
+    assert allowed is True, reason
 
 
 def test_pretool_stdin_multi_engine_and_non_game_fail_open(
@@ -90,7 +121,7 @@ def test_pretool_stdin_multi_engine_and_non_game_fail_open(
     assert evaluate_pretool_payload(
         {
             "cwd": str(non_game),
-            "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m ok"}},
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git branch -D main"}},
         }
     ) == {"decision": "allow"}
 
@@ -116,7 +147,7 @@ def test_pretool_stdin_multi_engine_and_non_game_fail_open(
     payload_str = json.dumps(
         {
             "cwd": str(three),
-            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}},
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin --delete main"}},
         }
     )
     monkeypatch.setattr(sys, "stdin", io.StringIO(payload_str))

@@ -67,14 +67,15 @@ class UnrealAdapter:
     priority = 90
 
     def detect(self, project_root: Path) -> EngineDetection:
-        uprojects = sorted(project_root.glob("*.uproject"))
-        if uprojects:
+        root = project_root.resolve()
+        uproject = _find_uproject(root, load_engine_manifest(root))
+        if uproject is not None:
             return EngineDetection(
                 matched=True,
                 engine_id=self.engine_id,
                 confidence=1.0,
                 auto_hook=True,
-                reason=uprojects[0].name,
+                reason=uproject.relative_to(root).as_posix(),
             )
         return EngineDetection(matched=False, engine_id=self.engine_id)
 
@@ -84,24 +85,24 @@ class UnrealAdapter:
     def profile(self, project_root: Path, **_kwargs: Any) -> dict[str, Any]:
         started = time.perf_counter()
         root = project_root.resolve()
-        uprojects = sorted(root.glob("*.uproject"))
-        uproject_path = uprojects[0] if uprojects else None
+        manifest = load_engine_manifest(root)
+        uproject_path = _find_uproject(root, manifest)
+        ue_dir = uproject_path.parent if uproject_path else root
         uproject_data = _read_json(uproject_path) if uproject_path else {}
 
-        manifest = load_engine_manifest(root)
         version = str(uproject_data.get("EngineAssociation") or "").strip() or None
         enabled_plugins = [
             str(p.get("Name"))
             for p in (uproject_data.get("Plugins") or [])
             if isinstance(p, dict) and p.get("Name") and p.get("Enabled", True)
         ]
-        modules, source_count = _scan_source_and_plugins(root, uproject_data)
-        render_info = _parse_default_engine_ini(root)
-        targets = _detect_targets(root)
-        editor_target = _detect_editor_target_name(root, uproject_path) if uproject_path else None
-        ue_root = _find_unreal_root(version, project_root=root)
+        modules, source_count = _scan_source_and_plugins(ue_dir, uproject_data, display_root=root)
+        render_info = _parse_default_engine_ini(ue_dir)
+        targets = _detect_targets(ue_dir)
+        editor_target = _detect_editor_target_name(ue_dir, uproject_path) if uproject_path else None
+        ue_root = _find_unreal_root(version, project_root=ue_dir)
         l1_mcp = _detect_l1_mcp(enabled_plugins, modules)
-        stack_flags = _detect_ue_stack(root, enabled_plugins, modules, targets)
+        stack_flags = _detect_ue_stack(ue_dir, enabled_plugins, modules, targets)
         elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
 
         return {
@@ -143,15 +144,37 @@ class UnrealAdapter:
 
     def inspect_lock(self, project_root: Path) -> dict[str, Any]:
         root = project_root.resolve()
+        manifest = load_engine_manifest(root)
+        uproject_path = _find_uproject(root, manifest)
+        ue_dir = uproject_path.parent if uproject_path else root
         editor_names = ["UnrealEditor.exe", "UE4Editor.exe"] if sys.platform == "win32" else ["UnrealEditor", "UE4Editor"]
         ubt_names = ["UnrealBuildTool.exe"] if sys.platform == "win32" else ["UnrealBuildTool"]
-        editor_pids = list_process_pids(editor_names)
+        extra_procs = [str(n).strip() for n in (manifest.get("process_names") or []) if str(n).strip()]
+        editor_pids = list_process_pids(list(dict.fromkeys([*editor_names, *[n for n in extra_procs if "buildtool" not in n.lower()]])))
         ubt_pids = list_process_pids(ubt_names)
         pids = list(dict.fromkeys([*editor_pids, *ubt_pids]))
-        live_coding_enabled = bool(_parse_default_engine_ini(root).get("live_coding_enabled"))
-        lockfile = root / "Intermediate" / "Build" / ".ubtlock"
-        exists = lockfile.is_file()
-        held = is_lockfile_held(lockfile) if exists else False
+        live_coding_enabled = bool(_parse_default_engine_ini(ue_dir).get("live_coding_enabled"))
+
+        lock_candidates: list[Path] = [ue_dir / "Intermediate" / "Build" / ".ubtlock"]
+        for raw_lock in manifest.get("lock_files") or []:
+            rel = str(raw_lock).strip()
+            if rel:
+                cand = (root / rel).resolve()
+                if cand not in lock_candidates:
+                    lock_candidates.append(cand)
+        lockfile = lock_candidates[0]
+        exists = False
+        held = False
+        for cand in lock_candidates:
+            if not cand.is_file():
+                continue
+            if not exists:
+                lockfile = cand
+                exists = True
+            if is_lockfile_held(cand):
+                lockfile = cand
+                held = True
+                break
         if ubt_pids:
             status = "editor_running"
             rec = "检测到 UnrealBuildTool 正在构建，请等待当前编译完成后再执行离线构建或测试。"
@@ -240,14 +263,14 @@ class UnrealAdapter:
                 blocked.update({"results_path": None, "test_results": None})
             return blocked
 
-        uprojects = sorted(root.glob("*.uproject"))
-        if not uprojects:
+        uproject = _find_uproject(root, manifest)
+        if uproject is None:
             return {"ok": False, "status": "engine_not_found", "engine": self.engine_id, "lock": lock, "command": [], "log_path": None, "diagnosis": None}
 
-        uproject = uprojects[0]
+        ue_dir = uproject.parent
         ue_root = _resolve_ue_root_from_executable(executable) if executable else _find_unreal_root(
             str(_read_json(uproject).get("EngineAssociation") or "").strip() or None,
-            project_root=root,
+            project_root=ue_dir,
         )
         if ue_root is None or not ue_root.exists():
             return {"ok": False, "status": "engine_not_found", "engine": self.engine_id, "lock": lock, "command": [], "log_path": None, "diagnosis": None}
@@ -261,7 +284,7 @@ class UnrealAdapter:
             if not ubt.is_file():
                 return {"ok": False, "status": "engine_not_found", "engine": self.engine_id, "lock": lock, "command": [], "log_path": None, "diagnosis": None}
             platform = "Win64" if sys.platform == "win32" else ("Mac" if sys.platform == "darwin" else "Linux")
-            target_name = _detect_editor_target_name(root, uproject)
+            target_name = _detect_editor_target_name(ue_dir, uproject)
             cmd = [str(ubt), target_name, platform, "Development", f"-Project={uproject}", "-WaitMutex", "-FromMsBuild"]
             exit_code, timed_out, duration_sec, stdout, stderr = run_subprocess(cmd, root, timeout_sec)
             if not log_file.is_file():
@@ -520,7 +543,41 @@ def _collect_module_types(root: Path, uproject_data: dict[str, Any]) -> dict[str
     return module_types
 
 
-def _scan_source_and_plugins(root: Path, uproject_data: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+def _find_uproject(project_root: Path, manifest: dict[str, Any] | None = None) -> Path | None:
+    """按 manifest uproject_path -> 根目录 *.uproject -> 1 级子目录 *.uproject 顺序定位工程文件。"""
+    root = project_root.resolve()
+    if manifest:
+        raw_path = str(manifest.get("uproject_path") or "").strip()
+        if raw_path:
+            cand = (root / raw_path).resolve()
+            if cand.is_relative_to(root) and cand.is_file() and cand.suffix.lower() == ".uproject":
+                return cand
+
+    direct = sorted(root.glob("*.uproject"))
+    if direct:
+        return direct[0]
+
+    sub_matches: list[Path] = []
+    try:
+        children = sorted(root.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return None
+    for child in children:
+        if not child.is_dir() or child.name.startswith(".") or child.name in _IGNORED_DIRS:
+            continue
+        for uproj in sorted(child.glob("*.uproject")):
+            if uproj.is_file():
+                sub_matches.append(uproj)
+    return sorted(sub_matches, key=lambda p: p.as_posix().lower())[0] if sub_matches else None
+
+
+def _scan_source_and_plugins(
+    root: Path,
+    uproject_data: dict[str, Any],
+    *,
+    display_root: Path | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    rel_base = display_root.resolve() if display_root is not None else root.resolve()
     modules: list[dict[str, Any]] = []
     source_count = 0
     seen_names: set[str] = set()
@@ -548,8 +605,8 @@ def _scan_source_and_plugins(root: Path, uproject_data: dict[str, Any]) -> tuple
                     modules.append(
                         {
                             "name": mod_name,
-                            "path": fpath.relative_to(root).as_posix(),
-                            "directory": current.relative_to(root).as_posix(),
+                            "path": fpath.relative_to(rel_base).as_posix(),
+                            "directory": current.relative_to(rel_base).as_posix(),
                             "is_editor": is_editor,
                             "references": refs,
                             "file_count": 0,
@@ -564,11 +621,13 @@ def _scan_source_and_plugins(root: Path, uproject_data: dict[str, Any]) -> tuple
         if not name or name in seen_names:
             continue
         mod_type = str(entry.get("Type") or "").lower()
+        fallback_dir = root / "Source" / name
+        rel_dir = fallback_dir.relative_to(rel_base).as_posix() if fallback_dir.is_relative_to(rel_base) else f"Source/{name}"
         modules.append(
             {
                 "name": name,
                 "path": "",
-                "directory": f"Source/{name}",
+                "directory": rel_dir,
                 "is_editor": any(k in mod_type for k in _EDITOR_MODULE_TYPES),
                 "references": [str(r) for r in (entry.get("AdditionalDependencies") or [])],
                 "file_count": 0,
@@ -689,12 +748,13 @@ def _detect_l1_mcp(enabled_plugins: Sequence[str], modules: Sequence[dict[str, A
 def _locate_unreal_log(root: Path, explicit_path: str | Path | None, manifest: dict[str, Any]) -> Path | None:
     if resolved := resolve_manifest_log_path(root, explicit_path, manifest):
         return resolved
-    logs_dir = root / "Saved" / "Logs"
+    uproject = _find_uproject(root, manifest)
+    ue_dir = uproject.parent if uproject else root
+    logs_dir = ue_dir / "Saved" / "Logs"
     if not logs_dir.is_dir():
         return None
-    uprojects = sorted(root.glob("*.uproject"))
-    if uprojects:
-        preferred = logs_dir / f"{uprojects[0].stem}.log"
+    if uproject is not None:
+        preferred = logs_dir / f"{uproject.stem}.log"
         if preferred.is_file():
             return preferred
     logs = sorted(logs_dir.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
