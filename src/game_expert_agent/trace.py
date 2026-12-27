@@ -453,7 +453,7 @@ def summarize_usage(
             cleaned = str(rule).strip()
             if cleaned:
                 ignored_rules[cleaned] += 1
-        if source == "hook" and action == "pretool_active":
+        if source == "hook" and action in ("pretool_active", "session_start"):
             key = (project or "-", engine or "unknown")
             ts = str(item.get("timestamp") or "")
             entry = hook_active.setdefault(key, {"project": key[0], "engine": key[1], "last_seen": ts, "count": 0})

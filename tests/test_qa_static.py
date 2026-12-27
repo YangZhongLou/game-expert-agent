@@ -40,15 +40,68 @@ def test_unreal_qa_rules(tmp_path: Path) -> None:
         '#include "UnrealEd.h"\n'
         "void AEnemy::Tick(float DeltaTime) {\n"
         "  UGameplayStatics::GetAllActorsOfClass(GetWorld(), AActor::StaticClass(), Actors);\n"
+        "  ConstructorHelpers::FObjectFinder<UStaticMesh> Mesh(TEXT(\"/Game/M\"));\n"
+        "}\n"
+        "void AEnemy::BeginPlay() {\n"
+        "  ConstructorHelpers::FClassFinder<AActor> Cls(TEXT(\"/Game/BP\"));\n"
+        "}\n"
+        "AEnemy::AEnemy() {\n"
+        "  ConstructorHelpers::FObjectFinder<UStaticMesh> OkMesh(TEXT(\"/Game/M\"));\n"
         "}\n",
         encoding="utf-8",
     )
-    rules = {f["rule"] for f in scan_file(cpp, engine="unreal")}
-    assert {"ue-runtime-editor-include", "ue-tick-hotpath-lookup"} <= rules
+    findings = scan_file(cpp, engine="unreal")
+    rules = [f["rule"] for f in findings]
+    assert "ue-runtime-editor-include" in rules
+    assert "ue-tick-hotpath-lookup" in rules
+    # 构造函数放行、BeginPlay 触发、Tick 内不重复报 ue-constructor-helper-outside-ctor
+    assert rules.count("ue-constructor-helper-outside-ctor") == 1
+    ctor_finding = next(f for f in findings if f["rule"] == "ue-constructor-helper-outside-ctor")
+    assert ctor_finding["line"] == 7
 
     hdr = tmp_path / "Enemy.h"
-    hdr.write_text("class AEnemy {\n  AActor* RawTarget;\n};\n", encoding="utf-8")
-    assert any(f["rule"] == "ue-raw-uobject-ptr" for f in scan_file(hdr, engine="unreal"))
+    hdr.write_text(
+        '#include "CoreMinimal.h"\n'
+        '#include "Enemy.generated.h"\n'
+        '// #include "CommentedOut.h"\n'
+        '#include "LateInclude.h"\n'
+        "class AEnemy {\n"
+        "  AActor* RawTarget;\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    hdr_findings = scan_file(hdr, engine="unreal")
+    assert any(f["rule"] == "ue-raw-uobject-ptr" for f in hdr_findings)
+    late_inc = [f for f in hdr_findings if f["rule"] == "ue-generated-include-not-last"]
+    assert len(late_inc) == 1 and late_inc[0]["line"] == 4
+
+    ok_hdr = tmp_path / "OkEnemy.h"
+    ok_hdr.write_text('#include "CoreMinimal.h"\n#include "OkEnemy.generated.h"\n// #include "Ignored.h"\n', encoding="utf-8")
+    assert not any(f["rule"] == "ue-generated-include-not-last" for f in scan_file(ok_hdr, engine="unreal"))
+
+    runtime_build = tmp_path / "MyGame.Build.cs"
+    runtime_build.write_text(
+        "public class MyGame {\n"
+        "  public MyGame() {\n"
+        '    PrivateDependencyModuleNames.AddRange(new string[] { "Core", "UnrealEd" });\n'
+        "    if (Target.bBuildEditor) {\n"
+        '      PrivateDependencyModuleNames.Add("AssetTools");\n'
+        "    }\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    bcs_findings = [f for f in scan_file(runtime_build, engine="unreal") if f["rule"] == "ue-buildcs-runtime-editor-dep"]
+    assert len(bcs_findings) == 1 and bcs_findings[0]["line"] == 3
+
+    editor_build = tmp_path / "MyGameEditor.Build.cs"
+    editor_build.write_text(
+        "public class MyGameEditor {\n"
+        '  public MyGameEditor() { PrivateDependencyModuleNames.Add("UnrealEd"); }\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    assert not any(f["rule"] == "ue-buildcs-runtime-editor-dep" for f in scan_file(editor_build, engine="unreal"))
 
 
 def test_godot_and_cocos_qa_rules(tmp_path: Path) -> None:

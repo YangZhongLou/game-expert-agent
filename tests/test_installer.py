@@ -62,6 +62,13 @@ def test_install_doctor_uninstall_builtin_and_local_host(
     assert plugin_meta["version"] == __version__
     assert len(plugin_meta["suggestedPrompts"]) == 3
 
+    hooks_cfg = json.loads((agy_dir / "hooks.json").read_text(encoding="utf-8"))
+    guard = hooks_cfg["game-guardrails"]
+    assert isinstance(guard["SessionStart"], list) and len(guard["SessionStart"]) == 1
+    assert "matcher" not in guard["SessionStart"][0]
+    assert "session-start" in guard["SessionStart"][0]["command"]
+    assert guard["PreToolUse"][0]["matcher"] == "write_file|edit_file|run_command"
+
     doc = run_doctor(proj, all_targets, home_dir=home)
     assert doc["ok"] is True
     assert doc["checks"]["project"]["engine"] == "godot"

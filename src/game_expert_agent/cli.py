@@ -41,6 +41,7 @@ from game_expert_agent.pipeline import (
 )
 from game_expert_agent.profiler import profile_project, write_profile_yaml
 from game_expert_agent.qa_static import scan_touched_files
+from game_expert_agent.session_hook import evaluate_session_start_payload
 from game_expert_agent.trace import (
     extract_result_meta,
     record_hook_heartbeat,
@@ -66,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
         "batch-check": _cmd_batch_check,
         "qa-scan": _cmd_qa_scan,
         "check-hook": _cmd_check_hook,
+        "session-start": _cmd_session_start,
         "run": _cmd_run,
         "improve": _cmd_improve,
         "bench": _cmd_bench,
@@ -82,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     code = handler(args)
     is_pretool = args.command == "check-hook" and getattr(args, "pretool_stdin", False)
     telemetry: dict[str, Any] = getattr(args, "_telemetry", {}) or {}
-    skip_usage = args.command == "stats" or is_pretool or bool(telemetry.get("skip_usage"))
+    skip_usage = args.command in ("stats", "session-start") or is_pretool or bool(telemetry.get("skip_usage"))
     if not skip_usage:
         engine_arg = getattr(args, "engine", None)
         resolved_engine = telemetry.get("engine") or (engine_arg if engine_arg and engine_arg != "auto" else None)
@@ -157,6 +159,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hook.add_argument("--read-only", action="store_true", help="只读模式（空白名单）")
     p_hook.add_argument("--json", action="store_true", help="输出 JSON 格式")
 
+    sub.add_parser("session-start", help="从 stdin 读取 Antigravity SessionStart JSON 并为游戏工程自动注入上下文")
     sub.add_parser("mcp-serve", help="以 Stdio 模式启动跨引擎伴生 L0 MCP 服务")
 
     p_run = sub.add_parser("run", help="运行跨引擎无人值守 5 阶段闭环")
@@ -391,7 +394,7 @@ def _cmd_qa_scan(args: argparse.Namespace) -> int:
 
 def _cmd_check_hook(args: argparse.Namespace) -> int:
     if args.pretool_stdin:
-        raw = sys.stdin.read()
+        raw = _read_stdin_utf8()
         try:
             payload = json.loads(raw) if raw.strip() else {}
         except json.JSONDecodeError:
@@ -420,8 +423,8 @@ def _cmd_check_hook(args: argparse.Namespace) -> int:
                 engine=ctx["engine"],
                 tool_name=ctx.get("tool_name"),
             )
-        # PreToolUse 严格按 protojson 解析 stdout，必须只输出单行合法 JSON。
-        print(json.dumps(decision, ensure_ascii=False))
+        # PreToolUse 严格按 protojson 解析 stdout，用 ensure_ascii 避免 Windows GBK 管道破坏中文。
+        print(json.dumps(decision, ensure_ascii=True))
         return 0
 
     if not args.project_path:
@@ -451,6 +454,28 @@ def _cmd_check_hook(args: argparse.Namespace) -> int:
     else:
         print(f"allowed={result['allowed']} action={result['action']} reason={result['reason']}")
     return 0 if result["allowed"] else 1
+
+
+def _read_stdin_utf8() -> str:
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        return buf.read().decode("utf-8-sig", errors="replace")
+    return sys.stdin.read()
+
+
+def _cmd_session_start(_args: argparse.Namespace) -> int:
+    raw = _read_stdin_utf8()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        payload = {}
+    try:
+        result = evaluate_session_start_payload(payload)
+    except Exception:
+        result = {}
+    # SessionStart 严格按 protojson 解析 stdout，输出纯 ASCII 单行合法 JSON。
+    print(json.dumps(result, ensure_ascii=True))
+    return 0
 
 
 def _cmd_run(args: argparse.Namespace) -> int:

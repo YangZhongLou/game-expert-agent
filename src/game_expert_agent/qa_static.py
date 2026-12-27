@@ -118,6 +118,16 @@ _UE_LOOKUP_RE = re.compile(
     r"(?:\bUGameplayStatics::GetAllActorsOfClass\s*\(|\bTActorIterator\s*<|\bLoadObject\s*<|\bStaticLoadObject\s*\(|\bConstructorHelpers::)"
 )
 _UE_EDITOR_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*["<](?:UnrealEd|Editor|AssetToolsModule)\.h[">]')
+_UE_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*["<]([^">]+)[">]')
+_UE_QUALIFIED_FUNC_RE = re.compile(r"^\s*(?:[\w:<>,*&~\s]+?\s+)?([A-Za-z_]\w*)::([A-Za-z_~]\w*)\s*\(")
+_UE_CTOR_HELPER_RE = re.compile(r"\bConstructorHelpers::F(?:Object|Class)Finder\s*<")
+_UE_BUILDCS_EDITOR_GUARD_RE = re.compile(
+    r"\bif\s*\(\s*(?:Target\.bBuildEditor\b|Target\.Type\s*==\s*TargetType\.Editor\b)"
+)
+_UE_BUILDCS_DEP_RE = re.compile(r"\b(?:Public|Private|DynamicallyLoaded)DependencyModuleNames\.(?:Add|AddRange)\b")
+_UE_BUILDCS_EDITOR_MOD_RE = re.compile(
+    r'"(UnrealEd|EditorStyle|LevelEditor|AssetTools|Blutility|PropertyEditor|EditorSubsystem|Kismet)"'
+)
 _UE_RAW_UPTR_RE = re.compile(
     r"^\s*(?:UObject|AActor|UActorComponent|USceneComponent|UUserWidget|UTexture\w*|UStaticMesh|USkeletalMesh|UMaterial\w*)\s*\*\s*[A-Za-z_]\w*\s*(?:=[^;]*)?;"
 )
@@ -272,8 +282,11 @@ def _scan_file_internal(
             raw_findings, extra_suppressed = _scan_unity_cs(stripped_lines, ignored, label, is_editor_module)
         else:
             raw_findings = _scan_generic_cs(stripped_lines, label)
+            if eng == "unreal" and path.name.lower().endswith(".build.cs"):
+                raw_findings.extend(_scan_unreal_build_cs(normalized, label, is_editor_module))
     elif eng == "unreal" and ext in (".h", ".hpp", ".cpp", ".cc"):
-        raw_findings = _scan_unreal_cpp(stripped_lines, raw_lines, label, ext, is_editor_module)
+        comment_lines = _strip_comments_keep_strings(normalized).split("\n")
+        raw_findings = _scan_unreal_cpp(stripped_lines, raw_lines, comment_lines, label, ext, is_editor_module)
     elif eng == "godot" and ext == ".gd":
         raw_findings = _scan_godot_gd(stripped_lines, raw_lines, label)
     elif eng == "cocos" and ext in (".ts", ".js", ".tsx", ".jsx"):
@@ -366,6 +379,7 @@ def _scan_generic_cs(lines: list[str], label: str) -> list[dict[str, Any]]:
 def _scan_unreal_cpp(
     lines: list[str],
     raw_lines: list[str],
+    comment_stripped_lines: list[str],
     label: str,
     ext: str,
     is_editor: bool,
@@ -375,12 +389,27 @@ def _scan_unreal_cpp(
     brace_depth = 0
     tick_pending = False
     tick_exit_depth: int | None = None
+    func_brace_depth = 0
+    func_pending = False
+    func_exit_depth: int | None = None
+    func_is_non_ctor = False
+    seen_generated_include = False
 
     for line_no, code in enumerate(lines, start=1):
         # 保留 #include 原始字面量供头文件检测。
         raw_line = raw_lines[line_no - 1]
+        comment_line = comment_stripped_lines[line_no - 1]
         if _update_guard_stack(code.strip(), editor_guard_stack, "WITH_EDITOR"):
             continue
+
+        if ext in (".h", ".hpp"):
+            inc_match = _UE_INCLUDE_RE.match(comment_line)
+            if inc_match:
+                inc_name = inc_match.group(1).strip().lower()
+                if seen_generated_include:
+                    findings.append(_finding(label, line_no, "ue-generated-include-not-last", "error", "`.generated.h` 必须是头文件中的最后一个 `#include`，否则 UHT 反射生成会失败。"))
+                elif inc_name.endswith(".generated.h"):
+                    seen_generated_include = True
 
         if not is_editor and not any(editor_guard_stack) and _UE_EDITOR_INCLUDE_RE.match(raw_line):
             findings.append(_finding(label, line_no, "ue-runtime-editor-include", "error", "非 Editor 模块直接包含了编辑器头文件，请包裹 `#if WITH_EDITOR`。"))
@@ -391,12 +420,96 @@ def _scan_unreal_cpp(
         if in_tick and _UE_LOOKUP_RE.search(code):
             findings.append(_finding(label, line_no, "ue-tick-hotpath-lookup", "error", "Tick/TickComponent 内禁止执行 GetAllActorsOfClass / TActorIterator / LoadObject 等重操作。"))
 
+        if ext in (".cpp", ".cc"):
+            if func_exit_depth is None and not func_pending:
+                fn_match = _UE_QUALIFIED_FUNC_RE.match(code)
+                if fn_match:
+                    cls_name, fn_name = fn_match.group(1), fn_match.group(2)
+                    paren_pos = code.find("(")
+                    prefix = code[:paren_pos]
+                    is_decl = ";" in code and ("{" not in code or code.find(";") < code.find("{"))
+                    if (
+                        cls_name not in _CONTROL_KEYWORDS
+                        and fn_name not in _CONTROL_KEYWORDS
+                        and cls_name != "ConstructorHelpers"
+                        and "=" not in prefix
+                        and not re.search(r"\breturn\b", prefix)
+                        and not is_decl
+                    ):
+                        func_pending = True
+                        func_is_non_ctor = cls_name != fn_name
+            open_count = code.count("{")
+            close_count = code.count("}")
+            in_func = func_exit_depth is not None or (func_pending and open_count > 0)
+            if func_pending and open_count > 0:
+                func_exit_depth = func_brace_depth
+                func_pending = False
+            elif func_pending and ";" in code:
+                func_pending = False
+                func_is_non_ctor = False
+            func_brace_depth = max(0, func_brace_depth + open_count - close_count)
+            if func_exit_depth is not None and func_brace_depth <= func_exit_depth:
+                func_exit_depth = None
+                func_is_non_ctor = False
+            if in_func and func_is_non_ctor and not in_tick and _UE_CTOR_HELPER_RE.search(code):
+                findings.append(_finding(label, line_no, "ue-constructor-helper-outside-ctor", "error", "`ConstructorHelpers::FObjectFinder`/`FClassFinder` 仅限构造函数内使用，请改用软引用或资产管理器。"))
+
         if ext in (".h", ".hpp") and _UE_RAW_UPTR_RE.match(code):
             prev_text = "\n".join(raw_lines[max(0, line_no - 4) : line_no - 1])
             if "UPROPERTY" not in prev_text and "TObjectPtr" not in raw_line:
                 findings.append(_finding(label, line_no, "ue-raw-uobject-ptr", "warning", "头文件中裸 UObject 指针未见 `UPROPERTY()`，可能导致 GC 悬空或无法追踪引用。"))
 
     findings.extend(_scan_empty_catch(lines, label))
+    return findings
+
+
+def _scan_unreal_build_cs(normalized: str, label: str, is_editor_module: bool) -> list[dict[str, Any]]:
+    if is_editor_module or "editor" in Path(label).name.lower():
+        return []
+    findings: list[dict[str, Any]] = []
+    comment_lines = _strip_comments_keep_strings(normalized).split("\n")
+    brace_depth = 0
+    guard_exit_depths: list[int] = []
+    guard_pending = False
+    in_dep_block = False
+
+    for line_no, code in enumerate(comment_lines, start=1):
+        stripped = code.strip()
+        if not stripped:
+            continue
+        same_line_guarded = False
+        if guard_pending and "{" in code:
+            guard_exit_depths.append(brace_depth)
+            guard_pending = False
+        elif guard_pending:
+            same_line_guarded = True
+            guard_pending = False
+
+        if _UE_BUILDCS_EDITOR_GUARD_RE.search(code) and not re.search(r"!\s*Target\.bBuildEditor\b", code):
+            open_pos = code.find("{")
+            close_paren = code.find(")", code.find("if"))
+            if open_pos != -1:
+                guard_exit_depths.append(brace_depth)
+            elif close_paren != -1 and code[close_paren + 1 :].strip():
+                same_line_guarded = True
+            else:
+                guard_pending = True
+
+        if _UE_BUILDCS_DEP_RE.search(code):
+            in_dep_block = True
+
+        guarded = bool(guard_exit_depths) or same_line_guarded
+        if in_dep_block and not guarded:
+            for match in _UE_BUILDCS_EDITOR_MOD_RE.finditer(code):
+                mod_name = match.group(1)
+                findings.append(_finding(label, line_no, "ue-buildcs-runtime-editor-dep", "error", f"Runtime `.Build.cs` 未受 `if (Target.bBuildEditor)` 保护即依赖编辑器模块 `{mod_name}`。"))
+
+        if ";" in code:
+            in_dep_block = False
+
+        brace_depth = max(0, brace_depth + code.count("{") - code.count("}"))
+        while guard_exit_depths and brace_depth <= guard_exit_depths[-1]:
+            guard_exit_depths.pop()
     return findings
 
 

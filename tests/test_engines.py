@@ -234,3 +234,253 @@ def test_threejs_batch_check_missing_toolchain_returns_engine_not_found(
     res = get_engine_adapter("threejs").batch_check(three, mode="compile")
     assert res["ok"] is False
     assert res["status"] == "engine_not_found"
+
+
+def test_parse_generic_build_log_ue_linker_uht_and_clang_fatal() -> None:
+    log = "\n".join(
+        [
+            "MyActor.cpp.obj : error LNK2019: unresolved external symbol \"void Foo(void)\" (?Foo@@YAXXZ)",
+            "LINK : fatal error LNK1120: 1 unresolved externals",
+            "D:/Proj/Source/MyGame/MyActor.h(25): Error: Unrecognized type 'UFakeType'",
+            "Source/Foo.cpp(12,5): error C2065: 'x': undeclared identifier",
+            "src/foo.cpp:1:10: fatal error: 'bar.h' file not found",
+        ]
+    )
+    res = parse_generic_build_log(log)
+    assert res["ok"] is False
+    assert res["status"] == "compile_error"
+    assert res["native_crash_lines"] == []
+    by_code = {e["code"]: e for e in res["compile_errors"]}
+    assert {"LNK2019", "LNK1120", "UHT", "C2065", "ERROR"} <= set(by_code.keys())
+    assert by_code["UHT"]["line"] == 25
+    assert by_code["C2065"]["column"] == 5
+
+    ue_fatal = parse_generic_build_log("Fatal error: [File:D:/UE/Engine/Source/Runtime/Core/Public/HAL/MallocBinned2.h]\n")
+    assert ue_fatal["status"] == "native_crash"
+
+
+def test_unreal_root_discovery_priority_and_exe_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from game_expert_agent.engines import unreal as ue_mod
+
+    monkeypatch.delenv("UNREAL_ENGINE_DIR", raising=False)
+    monkeypatch.setattr(ue_mod, "_read_windows_ue_registry_builds", lambda: {})
+
+    # 1. LauncherInstalled.dat
+    launcher_root = tmp_path / "LauncherUE54"
+    (launcher_root / "Engine" / "Build" / "BatchFiles").mkdir(parents=True)
+    dat_file = tmp_path / "LauncherInstalled.dat"
+    dat_file.write_text(
+        json.dumps({"InstallationList": [{"AppName": "UE_5.4", "InstallLocation": str(launcher_root)}]}),
+        encoding="utf-8",
+    )
+    assert ue_mod._read_launcher_installed_engines(dat_file)["5.4"] == str(launcher_root)
+    assert ue_mod._find_unreal_root("5.4", launcher_dat=dat_file) == launcher_root
+
+    # 2. 注册表 GUID 优先于 Launcher
+    reg_root = tmp_path / "SourceBuildGUID"
+    (reg_root / "Engine" / "Build" / "BatchFiles").mkdir(parents=True)
+    monkeypatch.setattr(ue_mod, "_read_windows_ue_registry_builds", lambda: {"{AAA-BBB}": str(reg_root)})
+    assert ue_mod._find_unreal_root("{aaa-bbb}", launcher_dat=dat_file) == reg_root
+
+    # 3. 源码版祖先目录优先于注册表
+    src_root = tmp_path / "UESourceRepo"
+    (src_root / "Engine" / "Build" / "BatchFiles").mkdir(parents=True)
+    nested_proj = src_root / "Games" / "Demo"
+    nested_proj.mkdir(parents=True)
+    assert ue_mod._find_unreal_root("{aaa-bbb}", project_root=nested_proj, launcher_dat=dat_file) == src_root
+
+    # 4. 环境变量 UNREAL_ENGINE_DIR 最高优先级 + exe 路径归一化
+    env_root = tmp_path / "EnvUE"
+    exe_file = env_root / "Engine" / "Binaries" / "Win64" / "UnrealEditor-Cmd.exe"
+    exe_file.parent.mkdir(parents=True)
+    exe_file.write_text("", encoding="utf-8")
+    assert ue_mod._resolve_ue_root_from_executable(exe_file) == env_root
+    monkeypatch.setenv("UNREAL_ENGINE_DIR", str(exe_file))
+    assert ue_mod._find_unreal_root("{aaa-bbb}", project_root=nested_proj, launcher_dat=dat_file) == env_root
+
+
+def test_unreal_ue4_ue5_targets_stack_packs_and_runtime_is_editor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from game_expert_agent.engines import unreal as ue_mod
+
+    monkeypatch.delenv("UNREAL_ENGINE_DIR", raising=False)
+    monkeypatch.setattr(ue_mod, "_read_windows_ue_registry_builds", lambda: {})
+    monkeypatch.setattr(ue_mod, "_read_launcher_installed_engines", lambda _dat=None: {})
+
+    ue4_root = tmp_path / "UE4_27"
+    ue4_cmd = ue4_root / "Engine" / "Binaries" / "Win64" / "UE4Editor-Cmd.exe"
+    ue5_root = tmp_path / "UE5_4"
+    ue5_cmd = ue5_root / "Engine" / "Binaries" / "Win64" / "UnrealEditor-Cmd.exe"
+    if __import__("sys").platform == "darwin":
+        ue4_cmd = ue4_root / "Engine" / "Binaries" / "Mac" / "UE4Editor-Cmd"
+        ue5_cmd = ue5_root / "Engine" / "Binaries" / "Mac" / "UnrealEditor-Cmd"
+    elif __import__("sys").platform != "win32":
+        ue4_cmd = ue4_root / "Engine" / "Binaries" / "Linux" / "UE4Editor-Cmd"
+        ue5_cmd = ue5_root / "Engine" / "Binaries" / "Linux" / "UnrealEditor-Cmd"
+    ue4_cmd.parent.mkdir(parents=True)
+    ue4_cmd.write_text("", encoding="utf-8")
+    ue5_cmd.parent.mkdir(parents=True)
+    ue5_cmd.write_text("", encoding="utf-8")
+    assert ue_mod._resolve_editor_cmd(ue4_root) == ue4_cmd
+    assert ue_mod._resolve_editor_cmd(ue5_root) == ue5_cmd
+
+    proj = tmp_path / "RealUE"
+    (proj / "Source" / "RealGame").mkdir(parents=True)
+    (proj / "Plugins" / "UnLua").mkdir(parents=True)
+    (proj / "Config").mkdir(parents=True)
+    (proj / "RealUE.uproject").write_text(
+        json.dumps(
+            {
+                "EngineAssociation": "5.4",
+                "Modules": [{"Name": "RealGame", "Type": "Runtime"}],
+                "Plugins": [
+                    {"Name": "GameplayAbilities", "Enabled": True},
+                    {"Name": "EnhancedInput", "Enabled": True},
+                    {"Name": "UnLua", "Enabled": True},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (proj / "Source" / "CustomGameEditor.Target.cs").write_text("public class CustomGameEditorTarget {}\n", encoding="utf-8")
+    (proj / "Source" / "CustomGameServer.Target.cs").write_text("public class CustomGameServerTarget {}\n", encoding="utf-8")
+    (proj / "Source" / "RealGame" / "RealGame.Build.cs").write_text(
+        'public class RealGame {\n  void f() {\n    if (Target.bBuildEditor) { PrivateDependencyModuleNames.AddRange(new string[] { "UnrealEd", "Niagara" }); }\n  }\n}\n',
+        encoding="utf-8",
+    )
+    (proj / "Config" / "DefaultEngine.ini").write_text(
+        "[/Script/LiveCoding.LiveCodingSettings]\nbEnabled=True\n",
+        encoding="utf-8",
+    )
+
+    prof = profile_project(proj)
+    assert prof["unreal"]["targets"] == ["CustomGameEditor", "CustomGameServer"]
+    assert prof["unreal"]["editor_target"] == "CustomGameEditor"
+    assert prof["unreal"]["live_coding_enabled"] is True
+    assert prof["stack"]["gas"] is True
+    assert prof["stack"]["enhanced_input"] is True
+    assert prof["stack"]["niagara"] is True
+    assert prof["stack"]["networking"] is True
+    assert prof["stack"]["scripting_plugins"] == ["unlua"]
+    # Runtime 模块即使在 bBuildEditor 下引用 UnrealEd，也必须保持 is_editor=False
+    real_mod = next(m for m in prof["modules"] if m["name"] == "RealGame")
+    assert real_mod["is_editor"] is False
+
+    adapter = get_engine_adapter("unreal")
+    assert adapter.select_packs(prof) == [
+        "common/core",
+        "unreal/core",
+        "unreal/gas-network",
+        "unreal/scripting",
+    ]
+
+
+def test_unreal_automation_results_and_batch_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from game_expert_agent.engines import unreal as ue_mod
+
+    # 1. index.json 解析
+    report_dir = tmp_path / "ue_report"
+    report_dir.mkdir()
+    (report_dir / "index.json").write_text(
+        json.dumps(
+            {
+                "totalDuration": 1.25,
+                "tests": [
+                    {"fullTestPath": "Project.Combat.Pass", "testDisplayName": "Pass", "state": "Success", "duration": 0.5, "entries": []},
+                    {
+                        "fullTestPath": "Project.Combat.Fail",
+                        "testDisplayName": "Fail",
+                        "state": "Fail",
+                        "duration": 0.75,
+                        "entries": [
+                            {"event": {"type": "Error", "message": "Expected 10 got 5"}, "filename": "CombatTest.cpp", "lineNumber": 42}
+                        ],
+                    },
+                    {"fullTestPath": "Project.Combat.Skip", "testDisplayName": "Skip", "state": "Skipped", "duration": 0.0, "entries": []},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    parsed = ue_mod.parse_unreal_automation_results(report_dir=report_dir)
+    assert parsed["ok"] is True
+    assert parsed["status"] == "test_failed"
+    assert parsed["summary"] == {"total": 3, "passed": 1, "failed": 1, "skipped": 1, "duration_sec": 1.25}
+    fail_case = next(c for c in parsed["cases"] if c["name"] == "Fail")
+    assert fail_case["result"] == "Failed"
+    assert "CombatTest.cpp:42" in fail_case["message"]
+
+    # 2. 日志回退解析 + 缺失状态
+    fallback_log = tmp_path / "ue_test.log"
+    fallback_log.write_text(
+        "Test Completed. Result={Success} Name={Smoke} Path={Project.Smoke}\n"
+        "Test Completed. Result={Failed} Name={Dmg} Path={Project.Dmg}\n",
+        encoding="utf-8",
+    )
+    fb = ue_mod.parse_unreal_automation_results(report_dir=tmp_path / "empty_dir", log_path=fallback_log)
+    assert fb["ok"] is True and fb["summary"]["passed"] == 1 and fb["summary"]["failed"] == 1
+    assert ue_mod.parse_unreal_automation_results(report_dir=tmp_path / "empty_dir")["status"] == "results_missing"
+
+    # 3. batch_check 编辑器运行拦截、allow_running_editor 放行、compile 目标与 test 报告
+    proj = tmp_path / "BatchUE"
+    (proj / "Source").mkdir(parents=True)
+    (proj / "Config").mkdir(parents=True)
+    (proj / "BatchUE.uproject").write_text(json.dumps({"EngineAssociation": "5.4"}), encoding="utf-8")
+    (proj / "Source" / "RealTargetEditor.Target.cs").write_text("", encoding="utf-8")
+    (proj / "Config" / "DefaultEngine.ini").write_text(
+        "[/Script/LiveCoding.LiveCodingSettings]\nbEnabled=True\n", encoding="utf-8"
+    )
+    ue_root = tmp_path / "FakeUE54"
+    ubt = ue_mod._resolve_ubt_script(ue_root)
+    editor_cmd = ue_mod._resolve_editor_cmd(ue_root)
+    ubt.parent.mkdir(parents=True, exist_ok=True)
+    ubt.write_text("", encoding="utf-8")
+    editor_cmd.parent.mkdir(parents=True, exist_ok=True)
+    editor_cmd.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(ue_mod, "list_process_pids", lambda names: [1234] if any("editor" in n.lower() for n in names) else [])
+    adapter = get_engine_adapter("unreal")
+    blocked = adapter.batch_check(proj, mode="compile", executable=ue_root)
+    assert blocked["ok"] is False
+    assert blocked["status"] == "blocked_by_running_editor"
+    assert "Live Coding" in blocked["recommendation"]
+
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str] | str, _cwd: Path, _timeout: int, **_kw: Any) -> tuple[int, bool, float, str, str]:
+        assert isinstance(cmd, list)
+        captured_cmds.append(cmd)
+        for arg in cmd:
+            if arg.startswith("-ReportExportPath="):
+                out_dir = Path(arg.split("=", 1)[1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "index.json").write_text(
+                    json.dumps(
+                        {
+                            "tests": [
+                                {"fullTestPath": "Project.A", "testDisplayName": "A", "state": "Fail", "duration": 0.1, "entries": []}
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+        return 0, False, 0.2, "", ""
+
+    monkeypatch.setattr(ue_mod, "run_subprocess", fake_run)
+    (proj / ".game-agent").mkdir(parents=True, exist_ok=True)
+    (proj / ".game-agent" / "engine.yaml").write_text("allow_running_editor: true\n", encoding="utf-8")
+
+    comp = adapter.batch_check(proj, mode="compile", executable=ue_root)
+    assert comp["ok"] is True
+    assert captured_cmds[0][1] == "RealTargetEditor"
+
+    test_res = adapter.batch_check(proj, mode="test", executable=ue_root, test_filter="Project.Combat")
+    assert test_res["ok"] is False
+    assert test_res["status"] == "test_failed"
+    assert any(a.startswith("-ReportExportPath=") for a in captured_cmds[1])
+    assert test_res["test_results"]["summary"]["failed"] == 1

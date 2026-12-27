@@ -305,6 +305,7 @@ def _install_one(target: str, home: Path, proj: Path | None, entry: dict[str, An
         plugin_dir = cfg_path.parent
         py_cmd = entry["command"]
         py_prefix = f'"{py_cmd}"' if " " in py_cmd else py_cmd
+        session_cmd = f"{py_prefix} -m game_expert_agent session-start"
         hook_cmd = f"{py_prefix} -m game_expert_agent check-hook --pretool-stdin"
         _write_text(
             plugin_dir / "plugin.json",
@@ -329,12 +330,15 @@ def _install_one(target: str, home: Path, proj: Path | None, entry: dict[str, An
             json.dumps(
                 {
                     "game-guardrails": {
+                        "SessionStart": [
+                            {"type": "command", "command": session_cmd, "timeout": 15}
+                        ],
                         "PreToolUse": [
                             {
                                 "matcher": "write_file|edit_file|run_command",
                                 "hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}],
                             }
-                        ]
+                        ],
                     }
                 },
                 ensure_ascii=False,

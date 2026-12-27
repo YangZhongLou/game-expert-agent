@@ -26,7 +26,13 @@ _TS_COLON_ERR_RE = re.compile(
     r"^(?P<file>.+?):(?P<line>\d+):(?P<col>\d+)\s*-\s*error\s+(?P<code>TS\d+):\s*(?P<message>.+)$"
 )
 _MSVC_ERR_RE = re.compile(
-    r"^(?P<file>.+?)\((?P<line>\d+)\)\s*:\s*(?:fatal )?error\s+(?P<code>[A-Z]+\d+):\s*(?P<message>.+)$"
+    r"^(?P<file>.+?)\((?P<line>\d+)(?:,(?P<col>\d+))?\)\s*:\s*(?:fatal )?error\s+(?P<code>[A-Z]+\d+):\s*(?P<message>.+)$"
+)
+_MSVC_LINKER_ERR_RE = re.compile(
+    r"^(?P<file>.+?)\s*:\s*(?:fatal )?error\s+(?P<code>[A-Z]+\d+):\s*(?P<message>.+)$"
+)
+_UHT_ERR_RE = re.compile(
+    r"^(?P<file>.+?)\((?P<line>\d+)\)\s*:\s*[Ee]rror:\s*(?P<message>.+)$"
 )
 _GCC_CLANG_ERR_RE = re.compile(
     r"^(?P<file>.+?):(?P<line>\d+):(?P<col>\d+):\s*(?:fatal )?error:\s*(?P<message>.+)$"
@@ -450,12 +456,7 @@ def parse_generic_build_log(
             index += 1
             continue
 
-        if _CRASH_RE.search(stripped) and not native_crash_lines:
-            native_crash_lines = lines[index : min(index + 40, total)]
-            if "fatal error:" not in stripped.lower():
-                index += len(native_crash_lines)
-                continue
-
+        # 先匹配编译/链接/UHT 错误，避免 Clang 缺头文件 `fatal error:` 被误判为 native_crash。
         if match := _ROSLYN_ERR_RE.match(stripped):
             _add_error(
                 match.group("file"),
@@ -476,8 +477,24 @@ def parse_generic_build_log(
             _add_error(
                 match.group("file"),
                 int(match.group("line")),
+                int(match.group("col") or 0),
+                match.group("code"),
+                match.group("message"),
+            )
+        elif match := _MSVC_LINKER_ERR_RE.match(stripped):
+            _add_error(
+                match.group("file"),
+                0,
                 0,
                 match.group("code"),
+                match.group("message"),
+            )
+        elif match := _UHT_ERR_RE.match(stripped):
+            _add_error(
+                match.group("file"),
+                int(match.group("line")),
+                0,
+                "UHT",
                 match.group("message"),
             )
         elif match := _GCC_CLANG_ERR_RE.match(stripped):
@@ -488,6 +505,11 @@ def parse_generic_build_log(
                 "ERROR",
                 match.group("message"),
             )
+        elif _CRASH_RE.search(stripped) and not native_crash_lines:
+            native_crash_lines = lines[index : min(index + 40, total)]
+            if "fatal error:" not in stripped.lower():
+                index += len(native_crash_lines)
+                continue
         elif match := _RUST_ERR_RE.match(stripped):
             file_name, line_no, col_no = "", 0, 0
             if index + 1 < total:

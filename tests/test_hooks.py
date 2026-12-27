@@ -179,3 +179,57 @@ def test_pretool_heartbeat_once_per_day_and_skips_non_game(
     assert len(hb_rows) == 1
     assert hb_rows[0]["engine"] == "threejs"
     assert hb_rows[0]["project"] == "ThreeHb"
+
+
+def test_session_start_auto_triggers_on_game_and_skips_non_game(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from game_expert_agent.session_hook import evaluate_session_start_payload
+    from game_expert_agent.trace import summarize_usage
+
+    usage_file = tmp_path / "ss_usage.jsonl"
+    monkeypatch.setenv("GAME_AGENT_USAGE_LOG", str(usage_file))
+
+    non_game = tmp_path / "PlainApp"
+    non_game.mkdir()
+    assert evaluate_session_start_payload({"cwd": str(non_game), "workspacePaths": [str(non_game)]}) == {}
+    assert not usage_file.exists()
+
+    ue_proj = tmp_path / "MyUEGame"
+    sub_dir = ue_proj / "Source" / "MyGame"
+    sub_dir.mkdir(parents=True)
+    (ue_proj / "MyUEGame.uproject").write_text(json.dumps({"EngineAssociation": "5.4"}), encoding="utf-8")
+
+    # 在工程根目录与 Source/ 子目录启动会话均应自动命中并生成 profile.yaml
+    res_root = evaluate_session_start_payload({"cwd": str(ue_proj)})
+    assert (ue_proj / ".game-agent" / "profile.yaml").is_file()
+    step = res_root["injectSteps"][0]["systemMessage"]
+    assert "unreal" in step["systemMessage"]
+    assert "unreal/core" in step["systemMessage"]
+    assert "MyUEGame" in step["metadata"]["user_markdown"]
+
+    res_sub = evaluate_session_start_payload({"cwd": str(sub_dir)})
+    assert "MyUEGame" in res_sub["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+
+    summary = summarize_usage(days=7, usage_log_path=usage_file)
+    assert len(summary["hook_active_projects"]) == 1
+    assert summary["hook_active_projects"][0]["project"] == "MyUEGame"
+    assert summary["hook_active_projects"][0]["engine"] == "unreal"
+    assert summary["hook_active_projects"][0]["count"] == 2
+
+    # 子进程实测 stdout 为单行纯 ASCII 合法 JSON
+    env = dict(os.environ)
+    env["GAME_AGENT_USAGE_LOG"] = str(usage_file)
+    proc = subprocess.run(
+        [sys.executable, "-m", "game_expert_agent", "session-start"],
+        input=json.dumps({"cwd": str(ue_proj)}),
+        text=True,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert len(proc.stdout.strip().splitlines()) == 1
+    assert proc.stdout.isascii()
+    parsed = json.loads(proc.stdout)
+    assert "injectSteps" in parsed
