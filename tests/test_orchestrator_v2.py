@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from game_expert_agent.profiler import profile_project
 from game_expert_agent.release_gates import evaluate_release_gates, load_release_gates
 from game_expert_agent.roster import check_allowlist_conflict, load_roster, ticket_requires_art_signoff
 from game_expert_agent.worktree_pool import (
+    _strip_win_extended_prefix,
     commit_worktree_changes,
     create_worktree,
     merge_branch_to_integration,
@@ -230,6 +232,25 @@ def test_worktree_pool_merge_guard_and_rollback(tmp_path: Path) -> None:
     rb = rollback_integration_branch(repo, "release/autopilot", merged["before_sha"])
     assert rb["ok"] is True
     assert remove_worktree(repo, wt_path, branch=wt["branch"], delete_branch=True)["ok"] is True
+
+
+def test_worktree_extended_prefix_strip_and_parallel_create(tmp_path: Path) -> None:
+    assert _strip_win_extended_prefix(r"\\?\C:\Temp\demo") == r"C:\Temp\demo"
+    assert _strip_win_extended_prefix(r"\\?\UNC\srv\share\demo") == r"\\srv\share\demo"
+    assert _strip_win_extended_prefix("C:/Temp/demo") == "C:/Temp/demo"
+
+    repo = tmp_path / "ParallelWtRepo"
+    _init_git_repo(repo)
+    assert not (repo / ".game-agent" / "worktrees").exists()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda i: create_worktree(repo, f"t-{i}"), range(4)))
+
+    assert all(r["ok"] is True for r in results), results
+    for r in results:
+        wt_str = str(r["worktree_path"])
+        assert "//?/" not in wt_str and "\\\\?\\" not in wt_str
+        assert remove_worktree(repo, wt_str, branch=r["branch"], delete_branch=True)["ok"] is True
 
 
 def test_antigravity_sdk_executor_guard_and_missing_pkg(tmp_path: Path) -> None:

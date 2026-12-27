@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any, Sequence
 
 MAX_USAGE_LOG_BYTES = 10 * 1024 * 1024
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_USAGE_LOG_LOCK = threading.Lock()
 
 
 def _validate_run_id(run_id: str) -> None:
@@ -287,13 +289,14 @@ def record_usage_event(
 
     try:
         target = default_usage_log_path(usage_log_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # 单文件达到阈值时轮转为 .1，避免长期运行无限膨胀。
-        if max_bytes > 0 and target.is_file() and target.stat().st_size >= max_bytes:
-            backup = target.with_name(target.name + ".1")
-            os.replace(target, backup)
-        with target.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+        with _USAGE_LOG_LOCK:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # 单文件达到阈值时轮转为 .1，避免长期运行无限膨胀。
+            if max_bytes > 0 and target.is_file() and target.stat().st_size >= max_bytes:
+                backup = target.with_name(target.name + ".1")
+                os.replace(target, backup)
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(event, ensure_ascii=False) + "\n")
         return target
     except OSError:
         return None

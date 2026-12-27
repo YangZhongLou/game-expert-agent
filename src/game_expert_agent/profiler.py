@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from game_expert_agent.engines.registry import detect_engine
+
+_PROFILE_WRITE_LOCK = threading.Lock()
 
 
 def profile_project(
@@ -45,5 +50,15 @@ def write_profile_yaml(
         else Path(project_path).resolve() / ".game-agent" / "profile.yaml"
     )
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(yaml.safe_dump(profile, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    raw = yaml.safe_dump(profile, allow_unicode=True, sort_keys=False)
+    # 锁内原子替换，避免并行波次同时覆写 profile.yaml 时在 Windows 触发 PermissionError。
+    with _PROFILE_WRITE_LOCK:
+        fd, tmp_name = tempfile.mkstemp(prefix="profile-", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(raw)
+            os.replace(tmp_name, target)
+        except Exception:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
     return target

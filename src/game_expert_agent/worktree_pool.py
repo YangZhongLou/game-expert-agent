@@ -33,6 +33,19 @@ def _run_git(cmd: Sequence[str], cwd: Path, *, timeout: int = 60) -> subprocess.
     )
 
 
+def _strip_win_extended_prefix(raw: str) -> str:
+    """剥离 Windows 扩展长路径前缀，避免 Git for Windows 报 Invalid argument。"""
+    if raw.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if raw.startswith("\\\\?\\"):
+        return raw[4:]
+    return raw
+
+
+def _normalize_worktree_path(path: Path) -> Path:
+    return Path(_strip_win_extended_prefix(str(path.resolve())))
+
+
 def _is_protected(branch: str, protected_branches: Sequence[str]) -> bool:
     needle = branch.strip().lower()
     return needle in {b.strip().lower() for b in protected_branches if b.strip()}
@@ -75,19 +88,19 @@ def create_worktree(
     branch_prefix: str = "game-agent/wt",
 ) -> dict[str, Any]:
     """为单个工单创建独立轻量 git worktree 与专属分支。"""
-    root = Path(repo_root).resolve()
+    root = _normalize_worktree_path(Path(repo_root))
     safe_id = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in worktree_id.strip())
     if not safe_id:
         raise ValueError("worktree_id 不能为空")
 
     wt_base = Path(worktree_root)
-    wt_dir = (wt_base if wt_base.is_absolute() else (root / wt_base)) / safe_id
-    wt_dir = wt_dir.resolve()
+    parent_dir = wt_base if wt_base.is_absolute() else (root / wt_base)
     branch = f"{branch_prefix.rstrip('/')}/{safe_id}"
-    wt_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    # 串行化 .git/worktrees 与 config/index 锁操作，防止同波并行创建 worktree 时竞态失败。
+    # 串行化目录创建、路径解析与 .git/worktrees 锁操作，防止 Windows 并发 resolve 返回长路径前缀。
     with _WORKTREE_LOCK:
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        wt_dir = _normalize_worktree_path(parent_dir / safe_id)
         proc = _run_git(["worktree", "add", "-b", branch, str(wt_dir), base_ref], root)
     if proc.returncode != 0:
         return {
@@ -117,8 +130,8 @@ def remove_worktree(
     protected_branches: Sequence[str] = DEFAULT_PROTECTED_BRANCHES,
 ) -> dict[str, Any]:
     """安全移除指定 worktree，可选删除临时分支（严禁删除受保护分支）。"""
-    root = Path(repo_root).resolve()
-    wt = Path(worktree_path).resolve()
+    root = _normalize_worktree_path(Path(repo_root))
+    wt = _normalize_worktree_path(Path(worktree_path))
     with _WORKTREE_LOCK:
         proc = _run_git(["worktree", "remove", "--force", str(wt)], root)
         _run_git(["worktree", "prune"], root)
@@ -251,7 +264,7 @@ def merge_branch_to_integration(
             "detail": f"禁止自动合入受保护分支: {integration_branch}",
         }
 
-    root = Path(repo_root).resolve()
+    root = _normalize_worktree_path(Path(repo_root))
     before_sha = _branch_exists(root, integration_branch)
     if before_sha is None:
         create_proc = _run_git(["branch", integration_branch, base_ref], root)
@@ -268,11 +281,11 @@ def merge_branch_to_integration(
 
     # 独立临时合线工作树，避免污染用户主工作区或热构建区。
     wt_base = Path(worktree_root)
-    merge_wt = (wt_base if wt_base.is_absolute() else (root / wt_base)) / f"_merge_{uuid.uuid4().hex[:8]}"
-    merge_wt = merge_wt.resolve()
-    merge_wt.parent.mkdir(parents=True, exist_ok=True)
+    merge_parent = wt_base if wt_base.is_absolute() else (root / wt_base)
     wt_dir_added = False
     with _WORKTREE_LOCK:
+        merge_parent.mkdir(parents=True, exist_ok=True)
+        merge_wt = _normalize_worktree_path(merge_parent / f"_merge_{uuid.uuid4().hex[:8]}")
         add_proc = _run_git(["worktree", "add", str(merge_wt), integration_branch], root)
         wt_dir_added = add_proc.returncode == 0
     if not wt_dir_added:
