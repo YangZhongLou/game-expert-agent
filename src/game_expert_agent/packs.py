@@ -25,6 +25,16 @@ def default_shared_dir(shared_dir: str | Path | None = None) -> Path:
     return (Path.home() / ".game-agent" / "shared").resolve()
 
 
+def improvement_shared_dir() -> Path:
+    """源码安装的跨工程经验留在 agent 仓库。显式配置和普通 wheel 沿用原有位置。"""
+    checkout = Path(__file__).resolve().parents[2]
+    if not os.environ.get("GAME_AGENT_SHARED_DIR", "").strip() and (
+        checkout / "src" / "game_expert_agent" / "packs.py"
+    ) == Path(__file__).resolve():
+        return checkout / ".game-agent" / "shared"
+    return default_shared_dir()
+
+
 def select_pack_names(profile: dict[str, Any]) -> list[str]:
     """根据 profile 字典调用对应引擎适配器选择内置知识包。"""
     engine_id = str(profile.get("engine") or "generic").strip().lower()
@@ -110,10 +120,12 @@ def load_knowledge_packs(
     # 自定义规则共享 240 行总预算，且公共规则按 engine 标签过滤防跨引擎误导。
     remaining_budget = MAX_CUSTOM_RULE_TOTAL_LINES
     rule_sources: list[tuple[str, Path, bool]] = []
-    if _should_probe_shared_dir(shared_dir):
-        rule_sources.append(("shared-rule", default_shared_dir(shared_dir) / "rules", True))
     if project_path is not None:
         rule_sources.append(("project-rule", Path(project_path).resolve() / ".game-agent" / "rules", False))
+    if shared_dir is None and improvement_shared_dir() != default_shared_dir():
+        rule_sources.append(("shared-rule", improvement_shared_dir() / "rules", True))
+    if _should_probe_shared_dir(shared_dir):
+        rule_sources.append(("shared-rule", default_shared_dir(shared_dir) / "rules", True))
 
     for prefix, rules_dir, filter_by_engine in rule_sources:
         if remaining_budget <= 0 or not _safe_is_dir(rules_dir):

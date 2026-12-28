@@ -62,7 +62,7 @@ protected_wipe_roots: [src, assets, content]
 | `game_profile_project` | 否 | 自动探测引擎并扫描画像，可选写出 `.game-agent/profile.yaml` |
 | `game_diagnose_log` | 是 | 定位并解析引擎/构建日志（Roslyn/MSVC/Clang/GCC/TS/Rust/Godot/Unreal/崩溃） |
 | `game_batch_check` | 否 | 执行离线编译或测试校验 |
-| `game_watchdog_status` | 是 | 汇总锁状态、运行中进程与最新日志健康摘要 |
+| `game_watchdog_status` | 是 | 汇总锁状态、最新日志健康摘要与 `auto_improve` 运行状态 |
 | `game_qa_scan` | 是 | 按引擎运行确定性静态 QA 审查 |
 | `game_run_autonomous_task` | 否 | 唤起 5 阶段无人值守闭环（`dry_run=True` 仅执行预检） |
 | `game_author_skill_or_rule` | 否 | 安全校验后新建或更新自建技能/规则（支持 `engine` 与 `scope` 路由） |
@@ -91,6 +91,22 @@ game-agent stats --days 7
 - **反膨胀与死代码 QA**：`game_qa_scan` / `game-agent qa-scan` 除引擎热路径规则外，默认以 `warning` 级别检查 `long-method`（>80 行）、`deep-nesting`（>3 层）、`commented-out-code`（≥5 行连续注释代码）、`dead-branch` 与 `unused-private-method`（跳过引擎生命周期/特性回调与 `partial class`），并自动采集 Git/SVN `diff_stats`（`+added / -deleted` 与净增 `net`）。
 - **全局结构化遥测**：`~/.game-agent/usage.jsonl`（达到 10 MB 自动轮转为 `.1`）记录 `mcp` / `cli` / `hook` / `pipeline` 的状态、耗时、`error_codes`、`qa_rules`、`warning_rules`、`ignored_rules`（误报监控）、`diff_net`、`block_category` 与 `generic` 识别回落原因；可用 `game-agent stats --days 7` 查看热点排行。
 - **反哺自动改进**：`game-agent improve <project>` 默认融合运行轨迹与全局 `usage.jsonl`（可用 `--no-usage` 关闭），自动识别高频编译错误、高频静态 QA 规则、重复门禁拦截与耗时瓶颈。
+
+### 持续自优化
+
+Stdio MCP 在已识别的游戏工程写入画像、运行批量检查、正式任务或正式波次时自动开始观察。只读查询和预检不会启动观察。观察随 MCP 退出而结束，关闭前再检查一次。若要在 IDE 关闭后继续工作，可独立运行同一观察器。
+
+```bash
+game-agent improve-watch <project> --interval 60  # 立即检查，之后每 60 秒检查一次
+game-agent improve-watch <project> --status       # 查看 running、last_check 和最近分析结果
+game-agent improve-watch <project> --once         # 单次增量检查
+```
+
+- 默认读取工程最近 100 条运行轨迹，接收开始观察后 30 天内的编译错误码、静态 QA 规则 ID 和门禁拦截类别。相同问题至少出现两次才会生成规则。后台不会调用模型、构建、编辑源码或执行版本控制操作。
+- 源码安装时，通用编译错误和已知 QA 规则写入 **agent 仓库**的 `.game-agent/shared/rules/`，按引擎标签加载。可用 `GAME_AGENT_SHARED_DIR` 覆盖共享目录。普通 wheel 安装沿用用户共享目录。
+- 游戏专有的错误、规则与高频返工模块写入**对应工程**的 `.game-agent/rules/`，门禁与返工摘要写入 `.game-agent/learnings.md`。原始命令和返工描述不会直接作为指令注入。新规则在后续会话或任务加载，保留同名已有规则。
+- 同一工程的多个观察器通过文件锁互斥。状态与精简信号存放在共享目录同级的 `auto-improve/<工程标识>/`，按规范化路径区分同名工程。输入未变时只更新心跳，失败会在下一轮重试。
+- 前台运行用 Ctrl+C 退出。在启动 MCP 前设置 `GAME_AGENT_AUTO_IMPROVE=0` 可关闭随会话启动的观察器。在目标工程创建 `.game-agent/auto-improve.disabled` 可暂停该工程所有观察器的自动写入，移除后恢复。手动执行 `improve --auto` 和 `run --auto-improve` 仍然有效。
 
 ## 架构文档
 

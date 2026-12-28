@@ -28,6 +28,7 @@ from game_expert_agent.improve import (
     propose_improvements,
     rollback_skill_or_rule,
 )
+from game_expert_agent.improve_watch import add_watch_arguments, watch_command
 from game_expert_agent.installer import install_targets, run_doctor, uninstall_targets
 from game_expert_agent.mcp_server import run_stdio_server
 from game_expert_agent.orchestrator import (
@@ -65,6 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "mcp-serve":
         run_stdio_server()
         return 0
+    if args.command == "improve-watch":
+        return watch_command(args)
 
     handlers = {
         "engines": _cmd_engines,
@@ -172,6 +175,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("session-start", help="从 stdin 读取 Antigravity SessionStart JSON 并为游戏工程自动注入上下文")
     sub.add_parser("mcp-serve", help="以 Stdio 模式启动跨引擎伴生 L0 MCP 服务")
+    add_watch_arguments(sub.add_parser("improve-watch", help="持续分析工程运行记录与新增诊断信号"))
 
     p_run = sub.add_parser("run", help="运行跨引擎无人值守 5 阶段闭环")
     p_run.add_argument("project_path", help="游戏工程根目录")
@@ -354,6 +358,7 @@ def _cmd_profile(args: argparse.Namespace) -> int:
 
 def _cmd_diagnose_log(args: argparse.Namespace) -> int:
     root = Path(args.project_path).resolve() if args.project_path else Path.cwd()
+    args.project_path = str(root)
     adapter, _ = detect_engine(root, explicit_engine=args.engine)
     result = adapter.diagnose_log(root, log_path=args.log, max_errors=args.max_errors)
     _attach_telemetry(args, "diagnose-log", result, engine=adapter.engine_id)

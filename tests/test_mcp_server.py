@@ -55,7 +55,12 @@ def test_mcp_server_real_stdio_multi_engine(tmp_path: Path) -> None:
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "game_expert_agent", "mcp-serve"],
-        env={"GAME_AGENT_SHARED_DIR": str(shared), "GAME_AGENT_USAGE_LOG": str(usage_log)},
+        env={
+            "GAME_AGENT_SHARED_DIR": str(shared),
+            "GAME_AGENT_USAGE_LOG": str(usage_log),
+            "GAME_AGENT_ENGINES_DIR": str(tmp_path / "engines"),
+            "GAME_AGENT_EXECUTORS_DIR": str(tmp_path / "executors"),
+        },
     )
 
     async def exercise() -> None:
@@ -77,6 +82,9 @@ def test_mcp_server_real_stdio_multi_engine(tmp_path: Path) -> None:
             )
             assert qa["ok"] is False
             assert qa["engine"] == "threejs"
+            await client.call_tool("game_qa_scan", {"project_path": str(three), "files": ["src/bad.ts"]})
+            status = _extract(await client.call_tool("game_watchdog_status", {"project_path": str(three)}))
+            assert status["auto_improve"]["running"] is True
 
             dry = _extract(
                 await client.call_tool(
@@ -89,6 +97,8 @@ def test_mcp_server_real_stdio_multi_engine(tmp_path: Path) -> None:
 
     asyncio.run(exercise())
 
+    # 会话短于默认轮询间隔，关闭时也应消费第二条信号。
+    assert (shared / "rules" / "threejs-qa-three-hotpath-alloc.md").is_file()
     rows = [json.loads(line) for line in usage_log.read_text(encoding="utf-8").splitlines() if line.strip()]
     diag_row = next(r for r in rows if r["action"] == "game_diagnose_log")
     qa_row = next(r for r in rows if r["action"] == "game_qa_scan")

@@ -7,22 +7,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import tempfile
+import uuid
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import yaml
 
 from game_expert_agent.engines.registry import detect_engine
-from game_expert_agent.packs import MAX_LEARNINGS_LINES, default_shared_dir
-from game_expert_agent.trace import load_run_traces, load_usage_events
+from game_expert_agent.packs import MAX_CUSTOM_RULE_TOTAL_LINES, MAX_LEARNINGS_LINES, default_shared_dir, improvement_shared_dir
+from game_expert_agent.trace import load_run_traces, load_usage_events, project_key
 
 MAX_AUTO_ITEMS_PER_BUCKET = 12
 _AUTO_TAG_RE = re.compile(r"\[auto:(?:err|qa|qa_rule|hook):[A-Za-z0-9_-]+\]")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,48}$")
+_SIGNAL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+_COMPILER_CODE = re.compile(r"(?:CS|TS|MSB|LNK|C|E|NU|BC)\d{3,6}")
 _GENERIC_THIRD_PARTY_MODS = frozenset(
     {"unitask", "yooasset", "hybridclr", "xlua", "puerts", "luban", "fairygui", "three", "vitest", "gut"}
 )
@@ -71,6 +77,40 @@ _SAFETY_BLOCK_PATTERNS = (
         "Forbidden rule permitting protected asset or VCS mutations",
     ),
 )
+
+
+@contextmanager
+def improvement_lock(path: Path) -> Iterator[bool]:
+    """进程退出时系统释放锁。锁文件本身可以长期保留。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.resolve() != path:
+        raise ValueError("自动改进锁不能重定向")
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            yield False
+            return
+        yield True
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """同目录原子替换，避免会话启动或另一个进程读取到半个文件。"""
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".improve-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
 
 
 def analyze_run_traces(
@@ -129,8 +169,9 @@ def analyze_run_traces(
             usage_log_path=usage_log_path,
         )
         proj_name_lower = root.name.lower()
+        key = project_key(root)
         for ev in events:
-            if str(ev.get("project") or "").strip().lower() != proj_name_lower:
+            if ev.get("project_key", key) != key or str(ev.get("project") or "").strip().lower() != proj_name_lower:
                 continue
             source = str(ev.get("source") or "")
             # 跳过 pipeline 事件，避免与本地 run_traces 重复计数。
@@ -230,11 +271,23 @@ def propose_improvements(
         usage_days=usage_days,
         usage_log_path=usage_log_path,
     )
+    return _propose_from_analysis(root, analysis, proposal_id)
+
+
+def _propose_from_analysis(root: Path, analysis: dict[str, Any], proposal_id: str | None = None) -> dict[str, Any]:
     learnings_path = root / ".game-agent" / "learnings.md"
     existing_lines = _read_lines(learnings_path)
     existing_keys = {_rule_dedup_key(line) for line in existing_lines if line.strip()}
-    new_rules = [rule for rule in analysis["candidate_rules"] if _rule_dedup_key(rule) not in existing_keys]
-    if not new_rules:
+    new_rules = []
+    for rule in analysis["candidate_rules"]:
+        key = _rule_dedup_key(rule)
+        if key not in existing_keys:
+            existing_keys.add(key)
+            new_rules.append(rule)
+    if len(existing_lines) > MAX_LEARNINGS_LINES:
+        return {"ok": False, "status": "line_limit_exceeded", "analysis": analysis}
+    merged_lines, evicted_rules = _merge_with_budget(existing_lines, new_rules, MAX_LEARNINGS_LINES)
+    if merged_lines == existing_lines:
         return {
             "ok": True,
             "status": "no_new_patterns",
@@ -246,8 +299,7 @@ def propose_improvements(
             "analysis": analysis,
         }
 
-    merged_lines, evicted_rules = _merge_with_budget(existing_lines, new_rules, MAX_LEARNINGS_LINES)
-    resolved_id = proposal_id or f"prop-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    resolved_id = proposal_id or f"prop-{uuid.uuid4().hex[:16]}"
     proposal_dir = root / ".game-agent" / "proposals"
     proposal_dir.mkdir(parents=True, exist_ok=True)
     proposal_path = proposal_dir / f"{resolved_id}.json"
@@ -263,7 +315,7 @@ def propose_improvements(
         "proposed_content": "\n".join(merged_lines) + "\n",
         "analysis": analysis,
     }
-    proposal_path.write_text(json.dumps(proposal, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(proposal_path, json.dumps(proposal, ensure_ascii=False, indent=2))
     return {
         "ok": True,
         "status": "proposal_created",
@@ -308,7 +360,7 @@ def apply_improvement_proposal(
     existed = learnings_path.is_file()
     previous_bytes = learnings_path.read_bytes() if existed else None
     learnings_path.parent.mkdir(parents=True, exist_ok=True)
-    learnings_path.write_text("\n".join(proposed_lines) + ("\n" if proposed_lines else ""), encoding="utf-8")
+    atomic_write_text(learnings_path, "\n".join(proposed_lines) + ("\n" if proposed_lines else ""))
 
     if verifier is not None:
         passed, detail = verifier()
@@ -321,7 +373,7 @@ def apply_improvement_proposal(
 
     proposal["applied"] = True
     proposal["applied_at"] = datetime.now(timezone.utc).isoformat()
-    prop_file.write_text(json.dumps(proposal, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(prop_file, json.dumps(proposal, ensure_ascii=False, indent=2))
     return {"ok": True, "status": "applied", "learnings_path": learnings_path.as_posix(), "line_count": len(proposed_lines), "verified": verifier is not None}
 
 
@@ -385,6 +437,7 @@ def author_skill_or_rule(
     source_run_id: str | None = None,
     shared_dir: str | Path | None = None,
     verifier: Callable[[], tuple[bool, str]] | None = None,
+    create_only: bool = False,
 ) -> dict[str, Any]:
     normalized_kind = kind.strip().lower()
     normalized_scope = scope.strip().lower()
@@ -433,6 +486,8 @@ def author_skill_or_rule(
         existing_count = sum(1 for _ in bucket_dir.glob("*.md")) if bucket_dir.is_dir() else 0
 
     existed = target.is_file()
+    if create_only and existed:
+        return {"ok": True, "status": "already_exists", "path": target.as_posix(), "scope": resolved_scope}
     if not existed and existing_count >= MAX_AUTO_ITEMS_PER_BUCKET:
         return {
             "ok": False,
@@ -459,13 +514,17 @@ def author_skill_or_rule(
     total_lines = len(full_text.splitlines())
     if total_lines > MAX_LEARNINGS_LINES:
         return {"ok": False, "status": "line_limit_exceeded", "reason": f"自建 {normalized_kind} 超过单文件上限 {MAX_LEARNINGS_LINES} 行"}
+    if normalized_kind == "rule":
+        other_lines = sum(len(_read_lines(p)) for p in bucket_dir.glob("*.md") if p != target)
+        if other_lines + total_lines > MAX_CUSTOM_RULE_TOTAL_LINES:
+            return {"ok": False, "status": "budget_exceeded", "reason": "自建规则总行数超限"}
 
     target.parent.mkdir(parents=True, exist_ok=True)
     backup_path: Path | None = None
     if existed:
         backup_path = target.with_name(target.name + ".bak")
         shutil.copy2(target, backup_path)
-    target.write_text(full_text, encoding="utf-8")
+    atomic_write_text(target, full_text)
 
     if verifier is not None:
         passed, detail = verifier()
@@ -473,8 +532,10 @@ def author_skill_or_rule(
             rollback_skill_or_rule(target)
             return {"ok": False, "status": "rolled_back_on_verification_failure", "reason": detail, "path": target.as_posix()}
 
-    history_file = root / ".game-agent" / "skill_history.jsonl"
+    history_file = (base_dir if create_only else root / ".game-agent") / "skill_history.jsonl"
     history_file.parent.mkdir(parents=True, exist_ok=True)
+    if history_file.resolve() != history_file or (history_file.exists() and history_file.stat().st_nlink > 1):
+        raise ValueError("自动改进历史文件不能重定向")
     event = {
         "timestamp": now_iso,
         "action": "updated" if existed else "created",
@@ -541,9 +602,12 @@ def rollback_skill_or_rule(file_path: str | Path, *, shared_dir: str | Path | No
 def list_custom_assets(project_path: str | Path, *, shared_dir: str | Path | None = None) -> dict[str, Any]:
     root = Path(project_path).resolve()
     shared = default_shared_dir(shared_dir)
+    shared_rules = _collect_assets(shared / "rules", "shared", "rule")
+    if shared_dir is None and improvement_shared_dir() != shared:
+        shared_rules.extend(_collect_assets(improvement_shared_dir() / "rules", "shared", "rule"))
     return {
         "shared_skills": _collect_assets(shared / "skills", "shared", "skill"),
-        "shared_rules": _collect_assets(shared / "rules", "shared", "rule"),
+        "shared_rules": shared_rules,
         "project_skills": _collect_assets(root / ".game-agent" / "skills", "project", "skill"),
         "project_rules": _collect_assets(root / ".game-agent" / "rules", "project", "rule"),
     }
@@ -561,7 +625,6 @@ def auto_evolve_from_traces(
     verifier: Callable[[], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
     root = Path(project_path).resolve()
-    engine_id = detect_engine(root)[0].engine_id
     analysis = analyze_run_traces(
         root,
         min_occurrences=min_occurrences,
@@ -569,98 +632,119 @@ def auto_evolve_from_traces(
         usage_days=usage_days,
         usage_log_path=usage_log_path,
     )
-    authored: list[dict[str, Any]] = []
+    shared = default_shared_dir(shared_dir) if shared_dir is not None else improvement_shared_dir()
+    if not any(analysis[k] for k in ("recurring_errors", "recurring_qa_rules", "recurring_hook_denies",
+                                     "recurring_reasons", "hotspot_paths")):
+        return {"ok": True, "status": "no_new_patterns", "authored": [], "analysis": analysis,
+                "learnings_result": {"ok": True, "status": "no_new_patterns"}}
+    with improvement_lock(shared / ".improve.lock") as acquired:
+        if not acquired:
+            return {"ok": False, "status": "busy", "authored": [], "analysis": analysis}
+        return _evolve(root, analysis, scope=scope, shared_dir=shared, verifier=verifier)
 
+
+# 只有已知的跨项目规则可以从日志自动进入公共目录。未知插件信号留在项目。
+_QA_TIPS = {
+    "runtime-using-unityeditor": "将 UnityEditor 依赖移入 Editor 程序集或用 UNITY_EDITOR 保护。",
+    "bare-async-void": "异步方法使用可等待的返回值，并在调用方处理异常。",
+    "update-hotpath-lookup": "在初始化时缓存每帧使用的组件与资源引用。",
+    "update-hotpath-gc": "将集合分配和 LINQ 移出每帧回调，复用缓冲区。",
+    "ue-generated-include-not-last": "将 .generated.h 放在头文件所有 #include 的最后。",
+    "ue-runtime-editor-include": "隔离编辑器依赖并检查 WITH_EDITOR 条件编译。",
+    "ue-tick-hotpath-lookup": "将全局对象枚举与资源加载移出 Tick，缓存引用。",
+    "ue-constructor-helper-outside-ctor": "ConstructorHelpers 仅用于构造函数，其他位置使用软引用。",
+    "ue-buildcs-runtime-editor-dep": "将编辑器依赖放入 Target.bBuildEditor 条件块。",
+    "godot-process-hotpath-lookup": "在 _ready 时缓存节点引用，避免在每帧回调加载资源。",
+    "cocos-update-hotpath-lookup": "在初始化时缓存节点和组件，避免每帧查找。",
+    "cocos-update-hotpath-alloc": "复用 Vec 与 Color 实例，避免每帧临时分配。",
+    "three-hotpath-gpu-alloc": "复用 Geometry、Material 与纹理，在卸载时释放。",
+    "three-hotpath-alloc": "将向量和矩阵分配移出渲染循环，复用临时对象。",
+    "three-hotpath-lookup": "缓存场景节点，避免每帧遍历场景树。",
+    "r3f-useframe-setstate": "在 useFrame 中使用 ref 更新帧状态，避免每帧 setState。",
+}
+
+
+def _evolve(
+    root: Path,
+    analysis: dict[str, Any],
+    *,
+    scope: str,
+    shared_dir: Path,
+    verifier: Callable[[], tuple[bool, str]] | None,
+) -> dict[str, Any]:
+    engine = detect_engine(root)[0].engine_id
+    shared = shared_dir
+    project = root / ".game-agent"
+    for directory in (project, project / "rules", project / "proposals", shared, shared / "rules"):
+        if directory.resolve() != directory:
+            raise ValueError("自动改进目录不能重定向")
+    if not _SIGNAL_ID.fullmatch(engine):
+        raise ValueError("引擎标识非法")
+    authored: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    local_rules: list[str] = []
+
+    def add(slug: str, title: str, body: str, *, reusable: bool) -> None:
+        builtin = engine in {"unity", "unreal", "godot", "cocos", "threejs", "generic"}
+        target_scope = scope if reusable and builtin else "project"
+        if target_scope == "project" and scope == "shared":
+            skipped.append("project_only")
+            return
+        result = author_skill_or_rule(
+            root, kind="rule", name=_to_slug(slug), description=title, content=f"# {title}\n\n{body}",
+            scope=target_scope, engine=engine, shared_dir=shared, verifier=verifier, create_only=True,
+        )
+        if result["status"] in ("already_exists", "bucket_limit_exceeded", "budget_exceeded", "line_limit_exceeded"):
+            skipped.append(result["status"])
+        else:
+            authored.append(result)
+
+    # 公共正文不携带某个游戏的次数、模块、日志片段或工程标识。
     for item in analysis["recurring_errors"]:
         code = item["code"]
-        slug = _to_slug(f"{engine_id}-error-{code}")
-        body = (
-            f"# 编译错误防护：{code}（{engine_id}）\n\n"
-            f"- 近期累计出现 {item['count']} 次 `{code}`。\n"
-            "- 修改相关源码后先核对该错误码对应的引用、类型与语法，再触发编译校验。"
-        )
-        authored.append(
-            author_skill_or_rule(
-                root,
-                kind="rule",
-                name=slug,
-                description=f"{engine_id} {code} 重复编译错误防护规则",
-                content=body,
-                scope=scope,
-                engine=engine_id,
-                shared_dir=shared_dir,
-                verifier=verifier,
-            )
-        )
-
+        if _SIGNAL_ID.fullmatch(code):
+            add(f"{engine}-error-{code}", f"{engine} 编译错误 {code}",
+                f"- 遇到 `{code}` 时先核对符号、引用与类型，修改后重新编译验证。",
+                reusable=bool(_COMPILER_CODE.fullmatch(code)))
     for item in analysis["recurring_qa_rules"]:
-        rule_id = item["rule"]
-        slug = _to_slug(f"{engine_id}-qa-{rule_id}")
-        body = (
-            f"# 静态 QA 防护：{rule_id}（{engine_id}）\n\n"
-            f"- 近期累计命中 `{rule_id}` {item['count']} 次。\n"
-            "- 编码阶段提前检查并规避该规则，完成后再跑 `game_qa_scan` 核验。"
-        )
-        authored.append(
-            author_skill_or_rule(
-                root,
-                kind="rule",
-                name=slug,
-                description=f"{engine_id} {rule_id} 重复静态 QA 缺陷防护规则",
-                content=body,
-                scope=scope,
-                engine=engine_id,
-                shared_dir=shared_dir,
-                verifier=verifier,
-            )
-        )
+        rule = item["rule"]
+        if _SIGNAL_ID.fullmatch(rule):
+            tip = _QA_TIPS.get(rule, "检查该工程对应的静态 QA 规则。")
+            add(f"{engine}-qa-{rule}", f"{engine} 静态 QA {rule}",
+                f"- {tip}完成后用 `game_qa_scan` 复验。", reusable=rule in _QA_TIPS)
 
-    hotspot_groups: dict[str, list[tuple[str, int]]] = {}
+    groups: dict[str, list[str]] = {}
     for item in analysis["hotspot_paths"]:
-        path_str = item["path"]
-        folder = Path(path_str).parent.as_posix()
-        key = folder if folder != "." else Path(path_str).stem
-        hotspot_groups.setdefault(key, []).append((path_str, item["count"]))
+        path = item["path"].replace("\\", "/")
+        if not re.fullmatch(r"[\w./-]{1,240}", path) or ".." in path.split("/") or path.startswith("/"):
+            continue
+        folder = Path(path).parent.as_posix()
+        groups.setdefault(folder if folder != "." else Path(path).stem, []).append(path)
+    for folder, paths in groups.items():
+        bullets = "\n".join(f"- `{p}`" for p in paths[:60])
+        add(f"module-{Path(folder).name}", f"高频返工模块检查 {folder}",
+            f"{bullets}\n- 改动前先核对既有单测与同模块实现。", reusable=False)
 
-    for folder, entries in hotspot_groups.items():
-        slug = _to_slug(f"module-{Path(folder).name}")
-        bullets = "\n".join(f"- `{p}`（近期失败 {c} 次）" for p, c in entries)
-        body = (
-            f"# 高频返工模块检查：{folder}\n\n"
-            f"{bullets}\n"
-            "- 改动该目录前先核对既有单测与同模块标杆实现，避免重复返工。"
-        )
-        authored.append(
-            author_skill_or_rule(
-                root,
-                kind="rule",
-                name=slug,
-                description=f"模块 {folder} 高频失败防护规则",
-                content=body,
-                scope=scope,
-                engine=engine_id,
-                shared_dir=shared_dir,
-                verifier=verifier,
-            )
-        )
-
-    proposal = propose_improvements(
-        root,
-        min_occurrences=min_occurrences,
-        include_usage=include_usage,
-        usage_days=usage_days,
-        usage_log_path=usage_log_path,
-    )
-    learnings_result: dict[str, Any] = proposal
+    # 返工说明和门禁详情可能含指令、命令或私有路径，不直接注入后续会话。
+    for item in analysis["recurring_hook_denies"]:
+        category = item["category"]
+        if _SIGNAL_ID.fullmatch(category):
+            local_rules.append(f"- [auto:hook:{category}] 近期重复触发 `{category}`，执行前先核对项目门禁。")
+    for item in analysis["recurring_reasons"]:
+        digest = hashlib.sha1(item["normalized"].encode("utf-8")).hexdigest()[:8]
+        local_rules.append(f"- [auto:qa:{digest}] 同类返工已出现 {item['count']} 次，请先复查工程运行报告。")
+    proposal = _propose_from_analysis(root, {**analysis, "candidate_rules": local_rules})
+    learnings = proposal
     if proposal["status"] == "proposal_created":
-        learnings_result = apply_improvement_proposal(root, proposal["proposal_path"], approved=True, verifier=verifier)
-
-    has_changes = bool(authored) or learnings_result.get("status") == "applied"
+        learnings = apply_improvement_proposal(root, proposal["proposal_path"], approved=True, verifier=verifier)
+    changed = any(r.get("ok") for r in authored) or learnings.get("status") == "applied"
+    ok = all(r.get("ok") for r in authored) and bool(learnings.get("ok"))
     return {
-        "ok": all(item.get("ok", False) for item in authored) and bool(learnings_result.get("ok", True)),
-        "status": "evolved" if has_changes else "no_new_patterns",
+        "ok": ok,
+        "status": ("evolved" if changed else "no_new_patterns") if ok else "failed",
         "authored": authored,
-        "learnings_result": learnings_result,
+        "skipped": skipped,
+        "learnings_result": learnings,
         "analysis": analysis,
     }
 

@@ -40,6 +40,8 @@ def _builtin_adapters() -> list[EngineAdapter]:
 
 def _load_external_adapters(engines_dir: str | Path | None = None) -> list[EngineAdapter]:
     # 从仓库外目录动态加载自定义引擎适配器，避免私有引擎逻辑混入主仓库。
+    if engines_dir is None and os.environ.get("GAME_AGENT_BUILTINS_ONLY") == "1":
+        return []
     loaded: list[EngineAdapter] = []
     try:
         root = default_engines_dir(engines_dir)

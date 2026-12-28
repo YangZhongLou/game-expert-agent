@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -169,6 +170,48 @@ def default_usage_log_path(usage_log_path: str | Path | None = None) -> Path:
     return (Path.home() / ".game-agent" / "usage.jsonl").resolve()
 
 
+def project_key(project_path: str | Path) -> str:
+    """同名工程独立归集，使用日志不记录绝对目录。"""
+    canonical = os.path.normcase(str(Path(project_path).resolve()))
+    return hashlib.sha256(os.fsencode(canonical)).hexdigest()[:24]
+
+
+def improvement_dir(project_path: str | Path) -> Path:
+    from game_expert_agent.packs import improvement_shared_dir
+
+    return improvement_shared_dir().parent / "auto-improve" / project_key(project_path)
+
+
+def _append_usage(target: Path, event: dict[str, Any], max_bytes: int) -> None:
+    with _USAGE_LOG_LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if max_bytes > 0 and target.is_file() and target.stat().st_size >= max_bytes:
+            os.replace(target, target.with_name(target.name + ".1"))
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def _record_improvement_signal(project: str | Path, event: dict[str, Any]) -> None:
+    """只向已启动观察的工程分发必要信号，不复制路径、命令或自由文本。"""
+    action = event["action"]
+    if action in ("diagnose-log", "batch-check", "game_diagnose_log", "game_batch_check"):
+        field = "error_codes"
+    elif action in ("qa-scan", "game_qa_scan"):
+        field = "qa_rules"
+    elif event["source"] == "hook" and not event["ok"]:
+        field = "block_category"
+    else:
+        return
+    value = (event.get("meta") or {}).get(field)
+    if not value:
+        return
+    folder = improvement_dir(project)
+    if folder.is_dir() and folder.resolve() == folder:
+        signal = {k: event[k] for k in ("timestamp", "source", "action", "project", "project_key", "ok")}
+        signal["meta"] = {field: value}
+        _append_usage(folder / "signals.jsonl", signal, MAX_USAGE_LOG_BYTES)
+
+
 def extract_result_meta(action: str, result: Any) -> dict[str, Any]:
     """从 MCP/CLI/Pipeline 结构化返回值中提取紧凑、脱敏的改进信号。"""
     if not isinstance(result, dict):
@@ -278,8 +321,6 @@ def record_usage_event(
         event["engine"] = engine
     if status:
         event["status"] = status
-    if project_path is not None and str(project_path).strip():
-        event["project"] = Path(project_path).name or str(project_path)
     if duration_ms is not None:
         event["duration_ms"] = round(float(duration_ms), 1)
     if detail:
@@ -287,16 +328,17 @@ def record_usage_event(
     if meta:
         event["meta"] = meta
 
+    if project_path is not None and str(project_path).strip():
+        try:
+            root = Path(project_path).resolve()
+            event["project"] = root.name
+            event["project_key"] = project_key(root)
+            _record_improvement_signal(root, event)
+        except (OSError, RuntimeError, ValueError):
+            pass  # 观察任务不能影响正常埋点、MCP 或门禁返回。
     try:
         target = default_usage_log_path(usage_log_path)
-        with _USAGE_LOG_LOCK:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            # 单文件达到阈值时轮转为 .1，避免长期运行无限膨胀。
-            if max_bytes > 0 and target.is_file() and target.stat().st_size >= max_bytes:
-                backup = target.with_name(target.name + ".1")
-                os.replace(target, backup)
-            with target.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+        _append_usage(target, event, max_bytes)
         return target
     except OSError:
         return None

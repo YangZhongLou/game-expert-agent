@@ -13,6 +13,7 @@ from mcp.types import ToolAnnotations
 from game_expert_agent import __version__
 from game_expert_agent.engines.registry import detect_engine
 from game_expert_agent.improve import author_skill_or_rule
+from game_expert_agent.improve_watch import McpWatchers, watch_status
 from game_expert_agent.orchestrator import get_orchestrator_status, run_wave
 from game_expert_agent.pipeline import run_autonomous_task
 from game_expert_agent.profiler import profile_project, write_profile_yaml
@@ -23,7 +24,7 @@ from game_expert_agent.trace import extract_result_meta, record_usage_event
 SERVER_NAME = "game_expert_agent"
 
 
-def create_mcp_server() -> MCPServer:
+def create_mcp_server(*, watchers: McpWatchers | None = None) -> MCPServer:
     """创建并注册 10 个跨引擎伴生 L0 与多 Agent 编排工具的 MCPServer 实例。"""
     server = MCPServer(
         name=SERVER_NAME,
@@ -49,6 +50,8 @@ def create_mcp_server() -> MCPServer:
             profile = profile_project(project_path, engine=engine)
             if write_yaml:
                 written = write_profile_yaml(profile, project_path)
+                if watchers is not None and profile["detection"]["auto_hook"]:
+                    watchers.observe(project_path)
                 return dict(profile, output_path=written.as_posix())
             return profile
 
@@ -69,7 +72,7 @@ def create_mcp_server() -> MCPServer:
             result.setdefault("engine", adapter.engine_id)
             return result
 
-        return _tracked("game_diagnose_log", project_path, _exec)
+        return _tracked("game_diagnose_log", project_path or str(Path.cwd()), _exec)
 
     @server.tool(annotations=exec_hints)
     def game_batch_check(
@@ -92,6 +95,8 @@ def create_mcp_server() -> MCPServer:
                 timeout_sec=timeout_sec,
             )
 
+        if watchers is not None:
+            watchers.observe(project_path)
         return _tracked("game_batch_check", project_path, _exec)
 
     @server.tool(annotations=ro_hints)
@@ -109,6 +114,7 @@ def create_mcp_server() -> MCPServer:
             return {
                 "engine": adapter.engine_id,
                 "lock": lock,
+                "auto_improve": watch_status(root),
                 "log_summary": {
                     "status": diagnosis["status"],
                     "compile_error_count": len(diagnosis["compile_errors"]),
@@ -142,6 +148,8 @@ def create_mcp_server() -> MCPServer:
         dry_run: bool = True,
     ) -> dict[str, Any]:
         """启动跨引擎全自动闭环（dry_run=True 仅执行 Stage 0 预检）。"""
+        if watchers is not None and not dry_run:
+            watchers.observe(project_path)
         return _tracked(
             "game_run_autonomous_task",
             project_path,
@@ -212,6 +220,8 @@ def create_mcp_server() -> MCPServer:
         allow_local_merge: bool = False,
     ) -> dict[str, Any]:
         """规划或运行多 Agent 并发波次（默认 dry_run=True 且 allow_local_merge=False）。"""
+        if watchers is not None and not dry_run:
+            watchers.observe(project_path)
         return _tracked(
             "game_run_wave",
             project_path,
@@ -276,4 +286,8 @@ def _tracked(action: str, project_path: str | None, fn: Callable[[], dict[str, A
 
 
 def run_stdio_server() -> None:
-    create_mcp_server().run(transport="stdio")
+    watchers = McpWatchers()
+    try:
+        create_mcp_server(watchers=watchers).run(transport="stdio")
+    finally:
+        watchers.close()
