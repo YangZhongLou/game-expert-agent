@@ -137,14 +137,8 @@ def analyze_run_traces(
 
     for trace in traces:
         outcome = str(trace.get("outcome") or "")
-        for code in trace.get("error_codes") or []:
-            normalized = str(code).strip().upper()
-            if normalized:
-                error_counts[normalized] += 1
-        for rule in trace.get("qa_rules") or []:
-            cleaned = str(rule).strip()
-            if cleaned:
-                qa_rule_counts[cleaned] += 1
+        error_counts.update({str(code).strip().upper() for code in trace.get("error_codes") or []} - {""})
+        qa_rule_counts.update({str(rule).strip() for rule in trace.get("qa_rules") or []} - {""})
         for stage_name, elapsed in (trace.get("stage_timings_sec") or {}).items():
             if isinstance(elapsed, (int, float)):
                 stage_timings.setdefault(str(stage_name), []).append(float(elapsed))
@@ -170,8 +164,10 @@ def analyze_run_traces(
         )
         proj_name_lower = root.name.lower()
         key = project_key(root)
+        errors_by_file: dict[str, set[str]] = {}
+        rules_by_file: dict[str, set[str]] = {}
         for ev in events:
-            if ev.get("project_key", key) != key or str(ev.get("project") or "").strip().lower() != proj_name_lower:
+            if ev.get("project_key") != key or str(ev.get("project") or "").strip().lower() != proj_name_lower:
                 continue
             source = str(ev.get("source") or "")
             # 跳过 pipeline 事件，避免与本地 run_traces 重复计数。
@@ -180,20 +176,19 @@ def analyze_run_traces(
             usage_events_analyzed += 1
             action = str(ev.get("action") or "")
             meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+            sources = meta.get("source_keys") or {}
             if action in ("diagnose-log", "batch-check", "game_diagnose_log", "game_batch_check"):
                 for code in meta.get("error_codes") or ():
-                    normalized = str(code).strip().upper()
-                    if normalized:
-                        error_counts[normalized] += 1
+                    errors_by_file.setdefault(str(code).strip().upper(), set()).update(sources.get(code, ()))
             if action in ("qa-scan", "game_qa_scan"):
                 for rule in meta.get("qa_rules") or ():
-                    cleaned = str(rule).strip()
-                    if cleaned:
-                        qa_rule_counts[cleaned] += 1
+                    rules_by_file.setdefault(str(rule).strip(), set()).update(sources.get(rule, ()))
             if source == "hook" and not bool(ev.get("ok")):
                 cat = str(meta.get("block_category") or "other")
                 detail = str(ev.get("detail") or "")[:120]
                 hook_deny_counts[(cat, detail)] += 1
+        error_counts |= Counter({code: max(1, len(files)) for code, files in errors_by_file.items() if code})
+        qa_rule_counts |= Counter({rule: max(1, len(files)) for rule, files in rules_by_file.items() if rule})
 
     recurring_errors = [{"code": c, "count": n} for c, n in error_counts.most_common() if n >= min_occurrences]
     recurring_reasons = [

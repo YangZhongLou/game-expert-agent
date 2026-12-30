@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 import yaml
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from game_expert_agent import __version__
@@ -18,6 +19,7 @@ from game_expert_agent.orchestrator import get_orchestrator_status, run_wave
 from game_expert_agent.pipeline import run_autonomous_task
 from game_expert_agent.profiler import profile_project, write_profile_yaml
 from game_expert_agent.qa_static import scan_touched_files
+from game_expert_agent.quality import QualityInputError, quality_report, record_quality_event
 from game_expert_agent.release_gates import evaluate_release_gates
 from game_expert_agent.trace import extract_result_meta, record_usage_event
 
@@ -25,13 +27,20 @@ SERVER_NAME = "game_expert_agent"
 
 
 def create_mcp_server(*, watchers: McpWatchers | None = None) -> MCPServer:
-    """创建并注册 10 个跨引擎伴生 L0 与多 Agent 编排工具的 MCPServer 实例。"""
+    """注册跨引擎伴生、开发质量和编排工具。"""
     server = MCPServer(
         name=SERVER_NAME,
         version=__version__,
         instructions=(
-            "Multi-engine companion L0 recovery, profiler, watchdog, QA scan, and preflight server "
-            "for Unity, Unreal Engine, Godot, Cocos Creator, Three.js, and custom game engines."
+            "Development coordinator, learning observer, L0 recovery, profiler, watchdog, QA and preflight server "
+            "for Unity, Unreal Engine, Godot, Cocos Creator, Three.js, and custom game engines. "
+            "When key requirements are ambiguous, ask concise questions and end the turn. "
+            "No draft code, edits or invented defaults before the user resolves them. When quality tracking is enabled, "
+            "the host's lead assistant interprets feedback in context and records structured game_quality_event "
+            "entries for actual milestones before replying and checks the receipt. Explanation requests alone are "
+            "not feedback. Preserve real feedback expressed in a question. Keep inferred decisions separate. "
+            "For chat-only work, never edit files, run commands, or delegate edits until explicitly authorized. "
+            "Use the local quality tool for actual development milestones even if the deliverable is in chat."
         ),
     )
 
@@ -44,14 +53,15 @@ def create_mcp_server(*, watchers: McpWatchers | None = None) -> MCPServer:
         project_path: str,
         engine: str = "auto",
         write_yaml: bool = True,
+        observe: bool = False,
     ) -> dict[str, Any]:
-        """自动探测引擎并扫描工程画像与模块拓扑，可选写入 .game-agent/profile.yaml。"""
+        """探测项目。普通开发项目用 write_yaml=false；observe=true 可显式请求按用户策略观察。"""
         def _exec() -> dict[str, Any]:
             profile = profile_project(project_path, engine=engine)
+            if watchers is not None and (write_yaml or observe):
+                watchers.observe(project_path)
             if write_yaml:
                 written = write_profile_yaml(profile, project_path)
-                if watchers is not None and profile["detection"]["auto_hook"]:
-                    watchers.observe(project_path)
                 return dict(profile, output_path=written.as_posix())
             return profile
 
@@ -205,12 +215,38 @@ def create_mcp_server(*, watchers: McpWatchers | None = None) -> MCPServer:
     def game_orchestrator_status(
         project_path: str,
     ) -> dict[str, Any]:
-        """只读汇总多 Agent 波次编排器状态、人工卡点与下波并发预览。"""
+        """只读返回用户统筹角色、适用经验、项目角色、人工卡点与下波预览。"""
         return _tracked(
             "game_orchestrator_status",
             project_path,
             lambda: get_orchestrator_status(project_path),
         )
+
+    @server.tool(annotations=write_idempotent_hints)
+    def game_quality_event(
+        project_path: str, task_id: str, event: str, evidence_id: str,
+        delivery: int = 0, issues: list[str] | None = None, direction_round: int = 0, host: str = "",
+        basis: str = "explicit", cause: str = "", next_delivery: int = 0, feedback_signal: str = "",
+    ) -> dict[str, Any]:
+        """回复前登记真实开发，聊天交付同样适用。task_id 用小写字母开头的短代号，后续复用回执 task_id。event 必填。澄清不立项。
+        首次直接交付用 start + delivery=0 + next_delivery=1。交付前纠正已定要求的理解（即使同时叫停）用 redirect + direction_round，单纯叫停或指定补救路径才用 intervene。另定目标用 change。
+        单独交付用 delivered + delivery=版本号。退回第 1 版并同轮交付第 2 版用 rework + delivery=1 + next_delivery=2 并传 issues，边界问题传 ["boundary_error"]，类别无据才传 []。
+        通过用 accepted。推断验收或退回传 basis=inferred。另有 abandoned、takeover。只传结构化编号，核对 events 和 current_delivery。
+        只问原理、理由或用法时不要调用。问句里有明确反馈仍按反馈记录。仅当用户确实报告结果但无法判定时才用 uncertain，须传 feedback_signal=partial_result（结果不完整）或 conflicting_results（结果矛盾）。"""
+        if event == "rework" and next_delivery and issues is None:
+            raise ToolError('同轮返工交付请补传 issues，边界错误用 ["boundary_error"]，证据不足用 []。用原证据重试。')
+        try:
+            return record_quality_event(
+                project_path, task_id, event, evidence_id, delivery, issues, direction_round,
+                host, basis, cause, next_delivery, feedback_signal,
+            )
+        except QualityInputError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(annotations=ro_hints)
+    def game_quality_report(week: str | None = None, project_path: str | None = None) -> dict[str, Any]:
+        """只读统计明确反馈及含推断的独立对照 including_inferred。默认上个完整周，current 指本周，也可传 YYYY-MM-DD。"""
+        return quality_report(week, project_path)
 
     @server.tool(annotations=exec_hints)
     def game_run_wave(
@@ -270,7 +306,7 @@ def _tracked(action: str, project_path: str | None, fn: Callable[[], dict[str, A
         raw_detail = res.get("reason") or res.get("message")
         if raw_detail:
             detail = str(raw_detail)[:160]
-    meta = extract_result_meta(action, res)
+    meta = extract_result_meta(action, res, project_path)
     record_usage_event(
         source="mcp",
         action=action,
@@ -288,6 +324,7 @@ def _tracked(action: str, project_path: str | None, fn: Callable[[], dict[str, A
 def run_stdio_server() -> None:
     watchers = McpWatchers()
     try:
+        watchers.observe()
         create_mcp_server(watchers=watchers).run(transport="stdio")
     finally:
         watchers.close()

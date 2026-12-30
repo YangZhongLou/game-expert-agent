@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import sys
 import threading
@@ -15,7 +16,9 @@ from typing import Any
 from game_expert_agent.engines.base import is_lockfile_held
 from game_expert_agent.engines.registry import detect_engine
 from game_expert_agent.improve import atomic_write_text, auto_evolve_from_traces, improvement_lock
-from game_expert_agent.trace import improvement_dir
+from game_expert_agent.roster import user_studios
+from game_expert_agent.session_hook import find_development_root, find_game_root
+from game_expert_agent.trace import improvement_dir, quality_sandbox
 
 DEFAULT_INTERVAL = 60
 
@@ -130,23 +133,44 @@ class McpWatchers:
         self.threads: dict[Path, threading.Thread] = {}
         self.lock = threading.Lock()
 
-    def observe(self, project: str) -> None:
+    def observe(self, project: str | None = None) -> None:
         if os.environ.get("GAME_AGENT_AUTO_IMPROVE", "1").lower() in ("0", "false", "off"):
             return
         try:
-            root = Path(project).resolve()
+            if project is None:
+                found = find_game_root([Path.cwd()])
+                root = found[0] if found else find_development_root([Path.cwd()])
+                if root is None:
+                    return
+            else:
+                root = Path(project).resolve()
+                if not root.is_dir():
+                    return
+                if not detect_engine(root)[1].auto_hook and user_studios().get("observe_development_projects") is not True:
+                    return
+            if quality_sandbox(root):
+                return
             with self.lock:
                 existing = self.threads.get(root)
                 if existing and existing.is_alive():
                     return
-                if not root.is_dir() or not detect_engine(root)[1].auto_hook or watch_status(root)["running"]:
-                    return
                 improvement_dir(root).mkdir(parents=True, exist_ok=True)
-                worker = threading.Thread(target=watch_project, args=(root,), kwargs={"stop": self.stop}, daemon=True)
+                worker = threading.Thread(target=self._watch, args=(root,), daemon=True)
                 self.threads[root] = worker
                 worker.start()
-        except (OSError, ValueError, RuntimeError):
-            return
+        except (OSError, ValueError, RuntimeError) as exc:
+            logging.warning("无法启动工程观察：%s", exc)
+
+    def _watch(self, root: Path) -> None:
+        while not self.stop.is_set():
+            try:
+                result = watch_project(root, stop=self.stop)
+            except (OSError, ValueError) as exc:
+                logging.warning("工程观察已中断：%s", exc)
+                return
+            if result["status"] != "already_running":
+                return
+            self.stop.wait(DEFAULT_INTERVAL)
 
     def close(self) -> None:
         self.stop.set()

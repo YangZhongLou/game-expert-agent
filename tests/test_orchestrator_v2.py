@@ -209,6 +209,59 @@ def test_roster_parsing_conflicts_and_art_signoff(tmp_path: Path) -> None:
     assert ticket_requires_art_signoff(roster, "ui", {"title": "排版微调与按钮居中"}) is False
 
 
+def test_user_roster_qa_veto_and_project_precedence(tmp_path: Path) -> None:
+    from game_expert_agent.packs import default_shared_dir
+
+    root = tmp_path / "project"
+    folder = root / ".game-agent"
+    folder.mkdir(parents=True)
+    shared = default_shared_dir()
+    agents = shared / "agents"
+    agents.mkdir(parents=True)
+    for name in ("lead", "coder", "tester"):
+        (agents / f"{name}.md").write_text(f"---\nname: {name}\n---\nonly-{name}")
+    (shared / "studios.yaml").write_text(
+        "coordinator: lead\ndefault_studio: dev\nstudios:\n"
+        "  dev: {director: lead, director_read_only: true, default_worker: coder, qa: tester, write_allowlist: [src/]}\n"
+    )
+    (folder / "release-gates.yaml").write_text("{}")
+    ledger = root / "Artifacts/experience-feedback/ledger.jsonl"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(json.dumps({"id": "T1", "title": "probe", "allowed_paths": ["src/"]}))
+    plan = plan_wave(root)
+    assert plan["ok"]
+    item = plan["selected_tickets"][0]
+    assert item["director_role"] == "lead" and item["role_prompt"] == "only-coder"
+    assert get_orchestrator_status(root)["coordination"]["roles"]["lead"]["read_only"]
+
+    def reject(stage, ctx):
+        assert stage == "verify" and ctx["read_only"] and ctx["allowed_paths"] == []
+        assert ctx["role_prompt"] == "only-tester"
+        return {"ok": True, "approved": False}
+
+    assert not build_independent_verifier(root, step_executor=reject)(item, {})["ok"]
+    assert run_wave(root, dry_run=False)["status"] == "no_executor_configured"
+    assert not (folder / "orchestrator/state.json").exists()
+    for bad_scope in (None, "src/", [""], ["../"], [".//./."], ["src/../docs"], ["docs/"]):
+        ledger.write_text(json.dumps({"id": "bad", "allowed_paths": bad_scope}))
+        assert not plan_wave(root)["ok"]
+    ledger.write_text('\n'.join(json.dumps({"id": p, "allowed_paths": [p]}) for p in ("src/./x.py", "src/x.py")))
+    conflict = plan_wave(root)
+    assert len(conflict["selected_tickets"]) == 1
+    assert conflict["selected_tickets"][0]["write_allowlist"] == ["src/x.py"]
+    assert len(conflict["skipped_tickets"]) == 1
+    ledger.write_text(json.dumps({"id": "T3", "role": "lead", "allowed_paths": ["src/"]}))
+    assert not plan_wave(root)["ok"]
+    ledger.write_text(json.dumps({"id": "T4", "allowed_paths": ["src/"]}))
+    (agents / "coder.md").write_text("---\nname: coder\ntools: [read_file, run_command]\n---\nRead only")
+    assert not plan_wave(root)["ok"]
+    ledger.write_text(json.dumps({"id": "T2", "title": "probe"}))
+    assert not plan_wave(root)["ok"]
+    (folder / "studios.yaml").write_text("studios: {}")
+    assert load_roster(root)["source"] == "project"
+    assert not load_roster(root)["roles"]
+
+
 def test_worktree_pool_merge_guard_and_rollback(tmp_path: Path) -> None:
     repo = tmp_path / "WtRepo"
     _init_git_repo(repo)

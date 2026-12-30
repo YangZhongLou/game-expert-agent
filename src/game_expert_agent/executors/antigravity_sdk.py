@@ -79,14 +79,14 @@ def build_antigravity_step_executor(
     runner_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> Callable[[str, dict[str, Any]], dict[str, Any]]:
     """构建面向 pipeline.py 的 Google Antigravity SDK 步骤执行器。"""
-    from game_expert_agent.pipeline import load_stage_models
+    from game_expert_agent.pipeline import _build_cli_executor_prompt, load_stage_models
 
     default_root = Path(project_path).resolve()
     resolved_cfg = load_stage_models("antigravity", config_path=models_config, overrides=stage_models)
 
     def execute(stage: str, context: dict[str, Any]) -> dict[str, Any]:
         target_root = Path(context.get("worktree_path") or context.get("project_root") or default_root).resolve()
-        read_only = bool(context.get("read_only")) or stage == "plan"
+        read_only = bool(context.get("read_only")) or stage in ("plan", "verify")
         allowed_paths = context.get("allowed_paths")
         guard = make_tool_guard(target_root, allowed_paths=allowed_paths, read_only=read_only)
         raw_model = resolved_cfg.get(stage) or resolved_cfg.get("default")
@@ -98,20 +98,7 @@ def build_antigravity_step_executor(
                 raise RuntimeError("antigravity runner_fn 必须返回 dict")
         else:
             agent_cls, config_cls, caps_cls = _load_antigravity_sdk()
-            prompt_parts = [
-                f"You are executing stage `{stage}` of game-expert-agent (engine={context.get('engine', 'generic')}).",
-            ]
-            if context.get("role"):
-                prompt_parts.append(f"Role: {context['role']} (studio={context.get('studio') or 'default'})")
-            if context.get("role_prompt"):
-                prompt_parts.append(str(context["role_prompt"]))
-            prompt_parts.append(
-                "Return ONLY one JSON object with keys: "
-                "allowed_paths (list[str]), touched_paths (list[str]), "
-                "needs_clarification (bool), questions (list[str]), summary (str)."
-            )
-            prompt_parts.append(f"Context:\n{json.dumps(context, ensure_ascii=False)}")
-            prompt = "\n\n".join(prompt_parts)
+            prompt = _build_cli_executor_prompt(stage, context)
 
             async def _invoke() -> str:
                 cfg_kwargs: dict[str, Any] = {

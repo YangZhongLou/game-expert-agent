@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
 import yaml
+
+from game_expert_agent.packs import default_shared_dir
 
 STUDIOS_MANIFEST_REL = ".game-agent/studios.yaml"
 _WRITE_TOOL_NAMES = frozenset({"edit", "write", "notebookedit", "edit_file", "write_file"})
@@ -73,33 +76,32 @@ def parse_agent_markdown(md_path: Path, *, force_read_only: bool = False) -> dic
             if isinstance(loaded, dict):
                 meta = loaded
         except yaml.YAMLError:
-            meta = {}
+            meta = {"read_only": True}
         body = text[match.end() :].strip()
 
     disallowed = _parse_disallowed_tools(meta.get("disallowedTools") or meta.get("disallowed_tools"))
     denied_write = any(item.lower() in _WRITE_TOOL_NAMES for item in disallowed)
+    if "tools" in meta:
+        denied_write |= not any(t.lower() in _WRITE_TOOL_NAMES for t in _parse_disallowed_tools(meta["tools"]))
+    if text.startswith("---") and (not match or not meta):
+        denied_write = True
     return {
         "name": str(meta.get("name") or md_path.stem).strip(),
         "description": str(meta.get("description") or "").strip(),
         "disallowed_tools": disallowed,
-        "read_only": bool(force_read_only or denied_write),
+        "read_only": bool(force_read_only or denied_write or meta.get("read_only")),
         "prompt_body": body,
         "source_path": md_path.as_posix(),
     }
 
 
-def _collect_studio_roles(studio: Mapping[str, Any]) -> tuple[list[tuple[str, bool]], list[str]]:
-    refs: list[tuple[str, bool]] = []
-    seen: set[str] = set()
-    ordered_names: list[str] = []
+def _collect_studio_roles(studio: Mapping[str, Any]) -> dict[str, bool]:
+    refs: dict[str, bool] = {}
 
     def _add(name: Any, read_only: bool) -> None:
         cleaned = str(name or "").strip()
-        if not cleaned or cleaned in seen:
-            return
-        seen.add(cleaned)
-        ordered_names.append(cleaned)
-        refs.append((cleaned, read_only))
+        if cleaned:
+            refs[cleaned] = refs.get(cleaned, False) or read_only
 
     director_ro = bool(studio.get("director_read_only", False))
     critics_ro = bool(studio.get("critics_read_only", False))
@@ -107,18 +109,44 @@ def _collect_studio_roles(studio: Mapping[str, Any]) -> tuple[list[tuple[str, bo
     for worker in studio.get("workers") or ():
         _add(worker, False)
     _add(studio.get("worker"), False)
+    _add(studio.get("default_worker"), False)
     for critic in studio.get("critics") or ():
         _add(critic, critics_ro)
     _add(studio.get("qa"), False)
     _add(studio.get("verifier"), False)
-    return refs, ordered_names
+    return refs
+
+
+def user_studios() -> dict[str, Any]:
+    """跨项目统筹策略只接受用户配置，项目清单不能开启全局学习。"""
+    path = default_shared_dir() / "studios.yaml"
+    if not path.is_file():
+        return {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, yaml.YAMLError):
+        logging.warning("用户角色清单读取失败，暂停用户角色派发")
+        return {"invalid": True}
+    if not isinstance(data, dict):
+        logging.warning("用户角色清单须为 YAML 映射，暂停用户角色派发")
+        return {"invalid": True}
+    return data
 
 
 def load_roster(project_path: str | Path) -> dict[str, Any]:
-    """加载 `<project>/.game-agent/studios.yaml` 及被引用的角色定义正文。"""
+    """项目角色库优先。没有项目清单时，可用用户共享角色库。"""
     root = Path(project_path).resolve()
     manifest_path = root / STUDIOS_MANIFEST_REL
-    if not manifest_path.is_file():
+    local = manifest_path.is_file()
+    if local:
+        raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8-sig", errors="replace"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"studios.yaml 必须为 YAML 映射对象：{manifest_path.as_posix()}")
+    else:
+        root = default_shared_dir()
+        manifest_path = root / "studios.yaml"
+        raw = user_studios()
+    if not local and not raw:
         return {
             "configured": False,
             "manifest_path": None,
@@ -130,11 +158,7 @@ def load_roster(project_path: str | Path) -> dict[str, Any]:
             "missing_roles": [],
         }
 
-    raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8-sig", errors="replace"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"studios.yaml 必须为 YAML 映射对象：{manifest_path.as_posix()}")
-
-    agents_rel = str(raw.get("agents_dir") or ".claude/agents").strip()
+    agents_rel = str(raw.get("agents_dir") or (".claude/agents" if local else "agents")).strip()
     agents_dir = (root / agents_rel).resolve()
     studios_raw = raw.get("studios") if isinstance(raw.get("studios"), dict) else {}
     shared_locks = [str(p).strip() for p in (raw.get("shared_locks") or ()) if str(p).strip()]
@@ -149,8 +173,7 @@ def load_roster(project_path: str | Path) -> dict[str, Any]:
             continue
         sid = str(studio_id).strip()
         studios[sid] = dict(studio_data)
-        role_refs, _ = _collect_studio_roles(studio_data)
-        for role_name, force_ro in role_refs:
+        for role_name, force_ro in _collect_studio_roles(studio_data).items():
             if role_name in roles:
                 if force_ro:
                     roles[role_name]["read_only"] = True
@@ -166,6 +189,8 @@ def load_roster(project_path: str | Path) -> dict[str, Any]:
 
     return {
         "configured": True,
+        "source": "project" if local else "user",
+        "default_studio": str(raw.get("default_studio") or ""),
         "manifest_path": manifest_path.as_posix(),
         "agents_dir": agents_dir.as_posix(),
         "default_runtime": default_runtime,
@@ -176,26 +201,51 @@ def load_roster(project_path: str | Path) -> dict[str, Any]:
     }
 
 
+def _user_write_scope(requested: Any, limits: Any) -> list[str]:
+    """用户级清单不能给任意工单默认写权限。限定了范围时工单只能收窄。"""
+    if not isinstance(requested, list) or not isinstance(limits, list):
+        return []
+    normalized: list[str] = []
+    for value in requested + limits:
+        if not isinstance(value, str) or value != value.strip() or not value:
+            return []
+        path = PurePosixPath(value.replace("\\", "/"))
+        if not path.parts or path.is_absolute() or ":" in value:
+            return []
+        if any(part.endswith((".", " ")) for part in path.parts):
+            return []
+        normalized.append(path.as_posix())
+    paths = normalized[:len(requested)]
+    bounds = tuple(p + "/" for p in normalized[len(requested):])
+    if bounds and any(not (p + "/").startswith(bounds) for p in paths):
+        return []
+    return paths
+
+
 def resolve_studio_for_ticket(roster: Mapping[str, Any], ticket: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     """根据工单 owner_studio 解析工作室配置与默认执行角色名。"""
     studios = roster.get("studios") or {}
-    studio_id = str(ticket.get("owner_studio") or ticket.get("studio") or "").strip()
+    studio_id = str(ticket.get("owner_studio") or ticket.get("studio") or roster.get("default_studio") or "").strip()
     studio = dict(studios.get(studio_id) or {})
     workers = [str(w).strip() for w in (studio.get("workers") or ()) if str(w).strip()]
+    workers.extend(str(studio[k]).strip() for k in ("worker", "default_worker") if studio.get(k))
     worker_name = (
         str(ticket.get("role") or "").strip()
         or (workers[0] if workers else "")
-        or str(studio.get("worker") or "").strip()
-        or str(studio.get("default_worker") or "").strip()
         or "game-client-engineer"
     )
+    if roster.get("source") == "user":
+        paths = _user_write_scope(ticket.get("allowed_paths"), studio.get("write_allowlist", []))
+    else:
+        paths = list(ticket.get("allowed_paths") or studio.get("write_allowlist") or [])
     return studio_id, {
         "studio_id": studio_id,
         "studio": studio,
         "worker_role": worker_name,
+        "declared_worker": worker_name in workers,
         "director_role": str(studio.get("director") or "").strip() or None,
         "qa_role": str(studio.get("qa") or studio.get("verifier") or "").strip() or None,
-        "write_allowlist": list(ticket.get("allowed_paths") or studio.get("write_allowlist") or []),
+        "write_allowlist": paths,
         "verify_tier": str(studio.get("verify_tier") or "automation"),
     }
 

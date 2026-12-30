@@ -216,7 +216,12 @@ def test_run_events_rotation_and_usage_driven_improve(tmp_path: Path) -> None:
     assert hb_sum["top_hook_denies"] == []
 
     analysis = analyze_run_traces(proj, min_occurrences=2, usage_log_path=usage_log)
-    # 1 (run_trace) + 1 (mcp game_diagnose_log) = 2，证明 pipeline 事件未重复计入
+    assert not analysis["recurring_errors"] and not analysis["recurring_qa_rules"]
+    record_run_trace(
+        proj, run_id="run-t2", task="another task", outcome="delivered", stage="stage4_deliver",
+        engine="threejs", error_codes=["ts2322", "TS2322"], qa_rules=["three-hotpath-alloc"],
+    )
+    analysis = analyze_run_traces(proj, min_occurrences=2, usage_log_path=usage_log)
     assert analysis["recurring_errors"] == [{"code": "TS2322", "count": 2}]
     assert analysis["recurring_qa_rules"] == [{"rule": "three-hotpath-alloc", "count": 2}]
     assert analysis["recurring_hook_denies"][0]["category"] == "serialized_asset"

@@ -48,6 +48,7 @@ from game_expert_agent.pipeline import (
 )
 from game_expert_agent.profiler import profile_project, write_profile_yaml
 from game_expert_agent.qa_static import scan_touched_files
+from game_expert_agent.quality import EVENTS, FEEDBACK_SIGNALS, ISSUE_CODES, quality_report, record_quality_event
 from game_expert_agent.release_gates import evaluate_release_gates
 from game_expert_agent.session_hook import evaluate_session_start_payload
 from game_expert_agent.trace import (
@@ -68,6 +69,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "improve-watch":
         return watch_command(args)
+    if args.command in ("quality-record", "quality-report"):
+        try:
+            if args.command == "quality-report":
+                result = quality_report(args.week, args.project)
+            else:
+                result = record_quality_event(
+                    args.project, args.task, args.event, args.evidence, args.delivery, args.issue,
+                    args.direction_round, args.host, args.basis, args.cause, args.next_delivery, args.feedback_signal,
+                )
+        except (ValueError, OSError) as exc:
+            print(f"[error] {exc}", file=sys.stderr)
+            return 2
+        _print_json(result)
+        return 0
 
     handlers = {
         "engines": _cmd_engines,
@@ -250,6 +265,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("--usage-log")
     p_stats.add_argument("--json", action="store_true", help="输出 JSON 格式")
 
+    record = sub.add_parser("quality-record", help="登记真实开发任务的交付与验收事件")
+    record.add_argument("project")
+    record.add_argument("task", help="跨交付复用的任务编号")
+    record.add_argument("event", choices=EVENTS)
+    record.add_argument("--evidence", required=True, help="证据编号，禁止传入原始对话")
+    record.add_argument("--delivery", type=int, default=0)
+    record.add_argument("--host", default="", help="宿主短编号，跨端沿用原任务编号")
+    record.add_argument("--basis", choices=("explicit", "inferred"), default="explicit", help="明确反馈或上下文推断")
+    record.add_argument("--cause", choices=("misunderstanding", "execution"), default="", help="需求理解或执行偏差")
+    record.add_argument("--direction-round", type=int, default=0, help="交付前用户纠偏轮次，从 1 开始")
+    record.add_argument("--next-delivery", type=int, default=0, help="同轮已备好可验收版本时一并登记下一交付轮次")
+    record.add_argument("--feedback-signal", choices=FEEDBACK_SIGNALS, default="",
+                        help="仅 uncertain 需指定用户实际反馈的结果依据，单纯追问不登记")
+    record.add_argument("--issue", action="append", help="返工问题类别，可重复。优先使用 " + ", ".join(ISSUE_CODES))
+    report = sub.add_parser("quality-report", help="按本机自然周汇总开发质量，默认上一个完整周")
+    report.add_argument("--project")
+    report.add_argument("--week", help="current 或该周的 YYYY-MM-DD")
+
     p_rc = sub.add_parser("release-check", help="机检 Gate A/B/C/D 上线门禁与 RC 冻结条件")
     p_rc.add_argument("project_path", help="游戏工程根目录")
     p_rc.add_argument("--run-commands", action="store_true", help="执行 Gate A 中绑定的检查命令")
@@ -327,7 +360,7 @@ def _attach_telemetry(
     raw_detail = result.get("reason") or result.get("message")
     if raw_detail and not result.get("ok", True):
         store["detail"] = str(raw_detail)[:160]
-    meta = extract_result_meta(action, result)
+    meta = extract_result_meta(action, result, getattr(args, "project_path", None))
     if meta:
         store["meta"] = meta
 

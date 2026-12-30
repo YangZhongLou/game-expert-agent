@@ -170,6 +170,11 @@ def default_usage_log_path(usage_log_path: str | Path | None = None) -> Path:
     return (Path.home() / ".game-agent" / "usage.jsonl").resolve()
 
 
+def quality_sandbox(project_root: Path) -> Path | None:
+    folder = project_root / ".game-agent" / "quality-sandbox"
+    return folder if folder.is_dir() or folder.is_symlink() else None
+
+
 def project_key(project_path: str | Path) -> str:
     """同名工程独立归集，使用日志不记录绝对目录。"""
     canonical = os.path.normcase(str(Path(project_path).resolve()))
@@ -209,19 +214,31 @@ def _record_improvement_signal(project: str | Path, event: dict[str, Any]) -> No
     if folder.is_dir() and folder.resolve() == folder:
         signal = {k: event[k] for k in ("timestamp", "source", "action", "project", "project_key", "ok")}
         signal["meta"] = {field: value}
+        sources = event["meta"].get("source_keys")
+        if sources:
+            signal["meta"]["source_keys"] = sources
         _append_usage(folder / "signals.jsonl", signal, MAX_USAGE_LOG_BYTES)
 
 
-def extract_result_meta(action: str, result: Any) -> dict[str, Any]:
+def extract_result_meta(action: str, result: Any, project_path: str | Path | None = None) -> dict[str, Any]:
     """从 MCP/CLI/Pipeline 结构化返回值中提取紧凑、脱敏的改进信号。"""
     if not isinstance(result, dict):
         return {}
     meta: dict[str, Any] = {}
 
+    sources: dict[str, set[str]] = {}
+
+    def add_source(code: str, item: dict[str, Any]) -> None:
+        if item.get("file"):
+            filename = os.path.normcase(os.path.normpath(os.path.join(project_path or "", str(item["file"]))))
+            sources.setdefault(code, set()).add(hashlib.sha256(os.fsencode(filename)).hexdigest()[:24])
+
     error_codes: list[str] = []
     for err in result.get("compile_errors") or (result.get("diagnosis") or {}).get("compile_errors") or ():
         if isinstance(err, dict) and err.get("code"):
-            error_codes.append(str(err["code"]).strip())
+            code = str(err["code"]).strip()
+            error_codes.append(code)
+            add_source(code, err)
     for code in result.get("error_codes") or ():
         cleaned = str(code).strip()
         if cleaned:
@@ -237,10 +254,16 @@ def extract_result_meta(action: str, result: Any) -> dict[str, Any]:
         rule = str(item["rule"]).strip()
         if item.get("severity") == "error":
             qa_rules.append(rule)
+            add_source(rule, item)
         else:
             warning_rules.append(rule)
     if qa_rules:
         meta["qa_rules"] = list(dict.fromkeys(qa_rules))[:20]
+    if sources:
+        meta["source_keys"] = {
+            code: sorted(sources[code])[:20]
+            for code in meta.get("error_codes", []) + meta.get("qa_rules", []) if code in sources
+        }
     if warning_rules:
         meta["warning_rules"] = list(dict.fromkeys(warning_rules))[:20]
 
@@ -331,6 +354,8 @@ def record_usage_event(
     if project_path is not None and str(project_path).strip():
         try:
             root = Path(project_path).resolve()
+            if source in ("cli", "mcp") and quality_sandbox(root):
+                return None
             event["project"] = root.name
             event["project_key"] = project_key(root)
             _record_improvement_signal(root, event)

@@ -12,7 +12,7 @@ from game_expert_agent import cli, improve_watch
 from game_expert_agent.improve import analyze_run_traces, auto_evolve_from_traces, improvement_lock
 from game_expert_agent.improve_watch import McpWatchers, watch_project, watch_status
 from game_expert_agent.packs import improvement_shared_dir, load_knowledge_packs
-from game_expert_agent.trace import improvement_dir, record_run_trace, record_usage_event
+from game_expert_agent.trace import extract_result_meta, improvement_dir, record_run_trace, record_usage_event
 
 
 def _project(root: Path) -> Path:
@@ -124,9 +124,10 @@ def test_watch_loop_is_singleton_and_reacts_to_new_input(tmp_path: Path) -> None
             time.sleep(0.025)
         assert watch_status(game)["running"]
         assert watch_project(game, once=True)["status"] == "already_running"
-        for _ in range(2):
+        for file in ("player.gd", "enemy.gd"):
+            finding = {"rule": "godot-process-hotpath-lookup", "file": file, "severity": "error"}
             record_usage_event(source="mcp", action="game_qa_scan", project_path=game,
-                               ok=False, meta={"qa_rules": ["godot-process-hotpath-lookup"]})
+                               ok=False, meta=extract_result_meta("game_qa_scan", {"findings": [finding]}))
         while watch_status(game)["status"] != "evolved" and time.monotonic() < deadline:
             time.sleep(0.025)
         assert watch_status(game)["rules_created"] == 1
@@ -134,6 +135,45 @@ def test_watch_loop_is_singleton_and_reacts_to_new_input(tmp_path: Path) -> None
         stop.set()
         thread.join(timeout=3)
     assert not thread.is_alive() and not watch_status(game)["running"]
+
+
+def test_workspace_watch_takes_over_when_another_session_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    game = _project(tmp_path)
+    monkeypatch.chdir(game)
+    monkeypatch.setattr(improve_watch, "DEFAULT_INTERVAL", 0.05)
+    watchers = McpWatchers()
+    try:
+        with improvement_lock(improvement_dir(game) / "watch.lock") as acquired:
+            assert acquired
+            watchers.observe()
+            watchers.observe(str(game))
+            assert len(watchers.threads) == 1
+            assert not (improvement_dir(game) / "state.json").exists()
+        deadline = time.monotonic() + 5
+        while watch_status(game)["status"] == "not_started" and time.monotonic() < deadline:
+            time.sleep(0.025)
+        assert watch_status(game)["running"]
+    finally:
+        watchers.close()
+    assert not watch_status(game)["running"]
+
+
+def test_workspace_skips_sibling_game_and_nested_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plain = tmp_path / "Plain"
+    plain.mkdir()
+    unreal = tmp_path / "Shooter"
+    unreal.mkdir()
+    (unreal / "Shooter.uproject").write_text("{}", encoding="utf-8")
+    nested = _project(tmp_path) / "Tools"
+    (nested / ".git").mkdir(parents=True)
+    watchers = McpWatchers()
+    for folder in (plain, nested):
+        monkeypatch.chdir(folder)
+        watchers.observe()
+    watchers.close()
+    assert not watchers.threads
 
 
 def test_watch_status_readonly_and_non_game_opt_out(
@@ -146,9 +186,53 @@ def test_watch_status_readonly_and_non_game_opt_out(
     assert not Path(os.environ["GAME_AGENT_USAGE_LOG"]).exists()
     watchers = McpWatchers()
     watchers.observe(str(tmp_path))
+    monkeypatch.chdir(game)
     monkeypatch.setenv("GAME_AGENT_AUTO_IMPROVE", "0")
+    watchers.observe()
     watchers.observe(str(game))
     assert not watchers.threads
     assert not improvement_dir(game).exists()
     assert cli.main(["improve-watch", str(game), "--once"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "no_new_patterns"
+
+
+def test_development_watch_is_opt_in_and_separate_from_game_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from game_expert_agent.engines.registry import detect_engine
+    from game_expert_agent.session_hook import evaluate_session_start_payload
+
+    project = tmp_path / "Backend"
+    src = project / "src"
+    src.mkdir(parents=True)
+    (project / "pyproject.toml").touch()
+    monkeypatch.chdir(src)
+    payload = {"cwd": str(src)}
+    watchers = McpWatchers()
+    watchers.observe()
+    assert not watchers.threads and not evaluate_session_start_payload(payload)
+    shared = improvement_shared_dir()
+    shared.mkdir(parents=True, exist_ok=True)
+    (shared / "studios.yaml").write_text("observe_development_projects: true\ncoordinator: lead\n")
+    result = evaluate_session_start_payload(payload)
+    assert "lead" in result["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "generic/core" not in result["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert not (project / ".game-agent").exists()
+    assert not detect_engine(project)[1].auto_hook
+    try:
+        watchers.observe()
+        watchers.observe(str(project))
+        assert list(watchers.threads) == [project.resolve()]
+        for file in ("app.py", "views.py"):
+            finding = {"rule": "python-regression", "file": file, "severity": "error"}
+            record_usage_event(source="mcp", action="game_qa_scan", project_path=project,
+                               ok=False, meta=extract_result_meta("game_qa_scan", {"findings": [finding]}))
+    finally:
+        watchers.close()
+    watch_project(project, once=True)
+    assert (project / ".game-agent/rules/generic-qa-python-regression.md").is_file()
+    assert not detect_engine(project)[1].auto_hook
+    monkeypatch.setenv("GAME_AGENT_AUTO_IMPROVE", "0")
+    disabled = McpWatchers()
+    disabled.observe(str(project))
+    assert not disabled.threads

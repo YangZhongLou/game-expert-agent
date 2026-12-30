@@ -18,12 +18,20 @@ from game_expert_agent.profiler import profile_project
 VALID_TARGETS = ("antigravity", "claude", "cursor", "vscode")
 SERVER_KEY = "game_expert_agent"
 
-_SKILL_CONTENT = """---
+_FEEDBACK_RULE = ("只问原因、规则或用法不登记。问句中含有评价、实测偏差、方向纠正或需求变化时，按内容和交付阶段登记。"
+                  "仅在用户确实报告了结果但结论未定时使用 uncertain，必传 feedback_signal=partial_result（结果不完整）"
+                  "或 conflicting_results（结果矛盾）。")
+
+_SKILL_CONTENT = f"""---
 name: game-expert-agent
 description: Use when working on any game engine project (Unity, Unreal, Godot, Cocos Creator, Three.js/R3F, Bevy, or custom engines via .game-agent/engine.yaml) to profile structure, diagnose build logs, run static QA, or execute gated autonomous tasks.
 ---
 
 # Game Expert Agent
+
+若目标、业务取值或验收标准存在会改变结果的歧义，先只读核实。仍不明确时只提出关键问题并结束本轮，用户答清前不写文件、不输出代码或占位草案。
+仅聊天交付时持续只读，直到用户明确要求落盘。禁止改文件、执行命令、生成画像和委派写入。真实开发事件仍用本机 `game_quality_event` 逐轮登记并核对回执。
+{_FEEDBACK_RULE}
 
 1. 先调用 `game_profile_project` 生成或刷新 `.game-agent/profile.yaml`，确认引擎类型、版本、模块边界与默认验证通道。
 2. 遇到编译报错、断言失败、Shader 错误或编辑器断连时，先调用 `game_watchdog_status` 与 `game_diagnose_log`。
@@ -32,7 +40,11 @@ description: Use when working on any game engine project (Unity, Unreal, Godot, 
 5. 严禁手动修改或删除引擎元数据（`.meta`/`.import`/`.uid`）、裸改序列化/二进制资产或删除主线分支（Git `main`/`master`、SVN `trunk`）；其它分支的常规与变更操作放行。
 """
 
-_RULES_CONTENT = """# game-expert-agent 默认工作流与安全红线
+_RULES_CONTENT = f"""# game-expert-agent 默认工作流与安全红线
+
+业务目标、规则取值或验收边界仍不明确时，先问清并结束本轮。不得一边提问一边给实现、代码草案或占位方案。明确后再实施。主线程逐轮根据上下文调用 `game_quality_event`，返工使用 `game_quality_report` 返回的 `issue_codes`。
+用户只要聊天中的方案、代码或补丁时，后续修订、验收均持续只读。未经明确落盘授权，跳过写文件、命令、画像生成和委派实施。每轮回复前核实本机质量回执，同轮反馈与交付用 `next_delivery` 一次登记。
+{_FEEDBACK_RULE}
 
 仅当当前工作区被识别为游戏工程（Unity / Unreal / Godot / Cocos Creator / Three.js / Bevy / Defold / LÖVE / Phaser / Babylon.js / PixiJS / PlayCanvas，或包含 `.game-agent/engine.yaml`）时自动按以下流程执行，普通非游戏仓库忽略本规则：
 
@@ -78,8 +90,8 @@ _PLUGIN_README_CONTENT = f"""# Game Expert Agent
 
 ## 内含能力
 
-- **10 个跨引擎伴生 L0 与多 Agent 编排 MCP 工具**（`game_expert_agent`）：
-  `game_profile_project`、`game_diagnose_log`、`game_batch_check`、`game_watchdog_status`、`game_qa_scan`、`game_run_autonomous_task`、`game_author_skill_or_rule`、`game_release_check`、`game_orchestrator_status`、`game_run_wave`。
+- **12 个跨引擎伴生 L0、开发质量与多 Agent 编排 MCP 工具**（`game_expert_agent`）：
+  `game_profile_project`、`game_diagnose_log`、`game_batch_check`、`game_watchdog_status`、`game_qa_scan`、`game_quality_event`、`game_quality_report`、`game_run_autonomous_task`、`game_author_skill_or_rule`、`game_release_check`、`game_orchestrator_status`、`game_run_wave`。
 - **双子代理**：
   - `game-client-engineer`：按写集完成实现、静态 QA 与编译/测试自愈。
   - `game-qa-verifier`：强制只读验收专家。

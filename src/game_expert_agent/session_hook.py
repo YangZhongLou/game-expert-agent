@@ -1,4 +1,4 @@
-"""Antigravity SessionStart 自动触发钩子：为游戏工程注入画像、知识包与工作流规范。"""
+"""会话开始时装配工程画像、知识包和用户选用的统筹策略。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from game_expert_agent.engines.base import EngineAdapter
 from game_expert_agent.engines.registry import detect_engine
 from game_expert_agent.packs import load_knowledge_packs, render_packs_prompt
 from game_expert_agent.profiler import profile_project, write_profile_yaml
+from game_expert_agent.roster import user_studios
 from game_expert_agent.trace import record_usage_event
 
 DEFAULT_PROFILE_MAX_AGE_SEC = 21600
@@ -24,7 +25,7 @@ def evaluate_session_start_payload(
     shared_dir: str | Path | None = None,
     usage_log_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """评估 Antigravity SessionStart 载荷；非游戏仓库静默返回 {}。"""
+    """默认只处理游戏项目，用户可单独启用普通开发项目观察。"""
     if not isinstance(payload, dict):
         return {}
 
@@ -33,14 +34,20 @@ def evaluate_session_start_payload(
     if isinstance(workspace_paths, list):
         candidates.extend(workspace_paths)
 
-    found = _find_game_root(candidates)
-    if found is None:
+    found = find_game_root(candidates)
+    root = found[0] if found else find_development_root(candidates)
+    if root is None:
         return {}
 
-    root, adapter = found
-    profile = _load_or_refresh_profile(root, adapter, max_age_sec=profile_max_age_sec)
+    adapter = found[1] if found else detect_engine(root)[0]
+    # 普通项目只生成内存画像，避免写 profile.yaml 后误触发游戏资产保护。
+    profile = (_load_or_refresh_profile(root, adapter, max_age_sec=profile_max_age_sec)
+               if found else profile_project(root))
     lock = adapter.inspect_lock(root)
     loaded_packs = load_knowledge_packs(profile, project_path=root, shared_dir=shared_dir)
+    if not found:
+        loaded_packs = [p for p in loaded_packs if p["name"].startswith(
+            ("project-learnings", "project-rule:", "shared-rule:"))]
     packs_prompt = render_packs_prompt(loaded_packs)
 
     project_name = str(profile.get("project_name") or root.name)
@@ -66,7 +73,7 @@ def evaluate_session_start_payload(
     )
 
     header_lines = [
-        "[game-expert-agent] 已自动识别游戏工程",
+        "[game-expert-agent] 已自动识别游戏工程" if found else "[game-expert-agent] 已识别开发工程",
         f"- 工程：{project_name}（{root.as_posix()}）",
         f"- 引擎：{engine_id}（版本：{engine_version}）",
         f"- 默认验证通道：{verify_channel} | 锁状态：{lock_status}",
@@ -82,7 +89,13 @@ def evaluate_session_start_payload(
             header_lines.append(f"- UE 配置：{' | '.join(ue_extras)}")
     if lock.get("recommendation"):
         header_lines.append(f"- 锁提示：{lock['recommendation']}")
-    header_lines.append("- 工作流指引：修改源码后自动调用 `game_qa_scan` 与 `game_batch_check` 验收；严禁手改元数据或裸改序列化/二进制资产，严禁自动提交。")
+    if found:
+        header_lines.append("- 工作流指引：修改源码后调用 game_qa_scan 和引擎验证；严禁手改元数据、裸改资产或自动提交。")
+    else:
+        header_lines.append("- 统筹开发与验证，使用项目原生测试。普通仓库不启用游戏资产钩子。")
+    coordinator = user_studios().get("coordinator")
+    if coordinator:
+        header_lines.append(f"- 主线程统筹：{coordinator}。读取 game_orchestrator_status 的 coordination 并按需委派。")
 
     system_text = "\n".join(header_lines)
     if packs_prompt:
@@ -105,7 +118,28 @@ def evaluate_session_start_payload(
     }
 
 
-def _find_game_root(candidates: list[Any]) -> tuple[Path, EngineAdapter] | None:
+def find_development_root(candidates: list[Any]) -> Path | None:
+    """仅在用户启用时找最近的开发根，不扫描兄弟目录或越过版本库。"""
+    if user_studios().get("observe_development_projects") is not True:
+        return None
+    markers = (".git", ".svn", "pyproject.toml", "requirements.txt", "setup.py", "package.json",
+               "CMakeLists.txt", "Cargo.toml", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts",
+               "Makefile", "xmake.lua", "SConstruct", "composer.json", "Gemfile", "Package.swift")
+    for raw in candidates:
+        if not raw:
+            continue
+        start = Path(raw).resolve()
+        if not start.is_dir():
+            continue
+        for path in (start, *start.parents):
+            if path == path.parent or path == Path.home():
+                break
+            if any((path / name).exists() for name in markers) or any(path.glob("*.csproj")) or any(path.glob("*.sln")):
+                return path
+    return None
+
+
+def find_game_root(candidates: list[Any]) -> tuple[Path, EngineAdapter] | None:
     direct_dirs: list[Path] = []
     seen: set[Path] = set()
     for raw in candidates:
@@ -123,15 +157,17 @@ def _find_game_root(candidates: list[Any]) -> tuple[Path, EngineAdapter] | None:
         if det.auto_hook:
             return path, adapter
 
-    # 未在当前层命中时向上回溯最多 3 层，兼容在 Source/ 或 Assets/ 子目录启动会话。
     for path in direct_dirs:
         current = path
-        for _ in range(3):
-            parent = current.parent
-            if parent == current or parent in seen:
+        for parent in path.parents:
+            if parent in seen or parent == parent.parent:
+                break
+            if (current / ".git").exists() or (current / ".svn").exists():
                 break
             seen.add(parent)
             adapter, det = detect_engine(parent)
+            if det.engine_id == "unreal" and "/" in det.reason:
+                break
             if det.auto_hook:
                 return parent, adapter
             current = parent

@@ -15,8 +15,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from game_expert_agent.engines.base import detect_vcs, load_engine_manifest
+from game_expert_agent.engines.registry import detect_engine
+from game_expert_agent.packs import load_knowledge_packs
 from game_expert_agent.pipeline import run_autonomous_task
 from game_expert_agent.qa_static import scan_touched_files
+from game_expert_agent.quality import quality_report
 from game_expert_agent.release_gates import (
     detect_gate_regression,
     evaluate_release_gates,
@@ -28,6 +31,7 @@ from game_expert_agent.roster import (
     load_roster,
     resolve_studio_for_ticket,
     ticket_requires_art_signoff,
+    user_studios,
 )
 from game_expert_agent.worktree_pool import (
     DEFAULT_INTEGRATION_BRANCH,
@@ -158,6 +162,30 @@ def _emit_webhook(
         return {"sent": False, "reason": str(exc)[:160]}
 
 
+def _coordination(root: Path) -> dict[str, Any]:
+    """宿主可独立使用统筹与经验信息，不把缺少发布门禁当成执行许可。"""
+    policy = user_studios()
+    if policy.get("invalid"):
+        return {"status": "invalid_user_studios"}
+    name = str(policy.get("coordinator") or "").strip()
+    if not name:
+        return {}
+    roster = load_roster(root)
+    adapter, _ = detect_engine(root)
+    packs = load_knowledge_packs({"engine": adapter.engine_id}, project_path=root)
+    return {
+        "coordinator": name,
+        "roster_source": roster.get("source"),
+        "roles": {key: {"read_only": role["read_only"], "description": role["description"]}
+                  for key, role in roster["roles"].items()},
+        "missing_roles": roster["missing_roles"],
+        "observe_development_projects": policy.get("observe_development_projects") is True,
+        "quality": quality_report("current", str(root)),
+        "lessons": [entry for entry in packs if entry["name"].startswith(
+            ("project-learnings", "project-rule:", "shared-rule:"))],
+    }
+
+
 def get_orchestrator_status(project_path: str | Path) -> dict[str, Any]:
     """只读汇总编排器当前状态、门禁快照与下波建议。"""
     root = Path(project_path).resolve()
@@ -166,6 +194,7 @@ def get_orchestrator_status(project_path: str | Path) -> dict[str, Any]:
     plan = plan_wave(root, phase=state["phase"], state=state)
     return {
         "ok": True,
+        "coordination": _coordination(root),
         "phase": state["phase"],
         "wave_index": state["wave_index"],
         "integration_branch": state["integration_branch"],
@@ -253,7 +282,16 @@ def plan_wave(
             continue
 
         needs_art = ticket_requires_art_signoff(roster, studio_id, ticket) and tid not in approved_art
-        role_info = (roster.get("roles") or {}).get(resolved["worker_role"]) or {}
+        roles = roster["roles"]
+        role_info = roles.get(resolved["worker_role"]) or {}
+        qa_name = resolved["qa_role"]
+        if roster.get("source") == "user" and (
+            not resolved["declared_worker"] or not allowlist or not role_info.get("prompt_body") or role_info["read_only"]
+            or qa_name == resolved["worker_role"] or not roles.get(qa_name, {}).get("prompt_body")
+            or not roles.get(resolved["director_role"], {}).get("prompt_body")
+        ):
+            skipped.append({"id": tid, "reason": "missing_write_scope_or_role"})
+            continue
         selected.append(
             {
                 "id": tid,
@@ -264,6 +302,7 @@ def plan_wave(
                 "worker_role": resolved["worker_role"],
                 "director_role": resolved["director_role"],
                 "qa_role": resolved["qa_role"],
+                "qa_prompt": roles.get(qa_name, {}).get("prompt_body"),
                 "role_read_only": bool(role_info.get("read_only", False)),
                 "role_prompt": str(role_info.get("prompt_body") or "") or None,
                 "write_allowlist": allowlist,
@@ -274,7 +313,7 @@ def plan_wave(
         )
 
     return {
-        "ok": True,
+        "ok": not any(t["reason"] == "missing_write_scope_or_role" for t in skipped),
         "wave_id": wave_id,
         "phase": active_phase,
         "max_concurrent": limit,
@@ -347,12 +386,13 @@ def build_independent_verifier(
                 "worktree_path": exec_root.as_posix() if exec_root != root else None,
                 "touched_paths": touched,
                 "role": qa_role,
+                "role_prompt": item.get("qa_prompt"),
                 "studio": item.get("owner_studio"),
                 "read_only": True,
                 "allowed_paths": [],
             }
             review = step_executor("verify", verify_ctx)
-            approved = bool(review.get("ok", review.get("approved", False)))
+            approved = review.get("approved") is True and review.get("ok", True) is True
             if not approved:
                 return {
                     "ok": False,
@@ -494,9 +534,13 @@ def run_wave(
             break
 
         plan = plan_wave(root, phase=state["phase"], state=state)
+        if not plan["ok"]:
+            return {"ok": False, "status": "plan_blocked", "plan": plan, "waves": wave_reports}
         selected = plan["selected_tickets"]
         if not selected:
             break
+        if step_executor is None:
+            return {"ok": False, "status": "no_executor_configured", "message": "未配置 step_executor"}
 
         wave_id = plan["wave_id"]
         before_gates = evaluate_release_gates(
@@ -511,8 +555,6 @@ def run_wave(
         # Phase 2：独立轻量 git worktree 并行改写
         def _execute_one(item: dict[str, Any]) -> dict[str, Any]:
             tid = item["id"]
-            if step_executor is None:
-                return {"item": item, "run_result": {"ok": False, "status": "no_executor_configured", "message": "未配置 step_executor"}}
             task_text = f"[{tid}] {item['title']}\n{item['raw_ticket'].get('repro', '')}".strip()
             run_res = run_autonomous_task(
                 root,
@@ -719,13 +761,14 @@ def run_wave(
             "webhooks": webhook_results,
         }
         state.setdefault("history", []).append(report)
+        save_state(root, state)
         _write_wave_report(root, wave_id, report)
         webhook_results.append(
             _emit_webhook(gates_cfg, "wave_completed", report, webhook_sender=webhook_sender)
         )
         wave_reports.append(report)
 
-    state_path = save_state(root, state)
+    state_path = _state_path(root) if wave_reports else save_state(root, state)
     return {
         "ok": True,
         "status": "waves_completed" if wave_reports else "no_runnable_tickets",
